@@ -70,6 +70,39 @@ class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.processed, 2)
 
 
+    async def test_close_is_bounded_when_handler_hangs(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handler(_raw: bytes | str) -> None:
+            started.set()
+            await release.wait()
+
+        pipeline = EventPipeline(handler, max_queue=1)
+        pipeline.start()
+        self.assertTrue(await pipeline.submit("stuck"))
+        await started.wait()
+        await asyncio.wait_for(pipeline.aclose(drain_timeout=0.05), timeout=1.0)
+        self.assertTrue(pipeline.closed)
+        self.assertIsNone(pipeline._task)
+        self.assertFalse(await pipeline.submit("after-close"))
+        release.set()
+
+    async def test_async_handler_runs_in_order(self) -> None:
+        seen: list[bytes | str] = []
+
+        async def handler(raw: bytes | str) -> None:
+            await asyncio.sleep(0)
+            seen.append(raw)
+
+        pipeline = EventPipeline(handler, max_queue=8)
+        pipeline.start()
+        for index in range(10):
+            await pipeline.submit(f"async-{index}")
+        await pipeline.aclose()
+        self.assertEqual(seen, [f"async-{index}" for index in range(10)])
+
+
 class MetricsTests(unittest.TestCase):
     """Bounded timing summaries and counters."""
 

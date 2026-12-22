@@ -126,16 +126,18 @@ class EventPipeline:
 
     async def aclose(self, drain_timeout: float = 10.0) -> None:
         """Stop accepting frames, drain what was accepted and join the task."""
-        if self._task is None:
-            self._closed = True
-            return
         self._closed = True
-        await self.drain(drain_timeout)
-        try:
-            await self._queue.put(None)
-        except asyncio.QueueFull:
-            # Drain may have timed out; cancel the consumer after one final try.
+        if self._task is None:
+            return
+        drained = await self.drain(drain_timeout)
+        if not drained:
+            # Never block shutdown on a full queue: cancel the stuck consumer.
             self._task.cancel()
+        else:
+            try:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
+                self._task.cancel()
         try:
             await self._task
         except asyncio.CancelledError:
