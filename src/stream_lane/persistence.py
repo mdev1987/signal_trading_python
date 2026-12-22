@@ -586,6 +586,7 @@ class PersistenceMixin:
         )
     def persist_state(self) -> None:
         """Atomically persist state.json including positions and counters."""
+        started = time.perf_counter()
         payload = {
             "version": 1,
             "mode": self.config.mode,
@@ -614,6 +615,12 @@ class PersistenceMixin:
         tmp = self.state_path.with_suffix(".json.tmp")
         tmp.write_text(_dumps(payload), encoding="utf-8")
         tmp.replace(self.state_path)
+        metrics = getattr(self, "metrics", None)
+        if metrics is not None:
+            metrics.observe(
+                "persistence_latency_ms",
+                (time.perf_counter() - started) * 1000.0,
+            )
     def _append_trade(self, trade: dict[str, Any]) -> None:
         """Append one closed trade once, deduplicated by (mint, entry_ts)."""
         key = (trade["mint"], int(trade["entry_ts"]))

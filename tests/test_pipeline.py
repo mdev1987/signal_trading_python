@@ -1,0 +1,91 @@
+"""Tests for the bounded ordered event pipeline and lightweight metrics."""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+
+from stream_lane.events import EventPipeline
+from stream_lane.metrics import Metrics
+
+
+class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
+    """Ordering, backpressure and failure isolation of the frame pipeline."""
+
+    async def test_preserves_fifo_order_and_records_metrics(self) -> None:
+        seen: list[bytes | str] = []
+        metrics = Metrics()
+        pipeline = EventPipeline(seen.append, metrics=metrics, max_queue=8)
+        pipeline.start()
+        for index in range(50):
+            self.assertTrue(await pipeline.submit(f"event-{index}"))
+        await pipeline.aclose()
+        self.assertEqual(seen, [f"event-{index}" for index in range(50)])
+        snap = metrics.snapshot()
+        self.assertEqual(snap["counters"]["events_processed"], 50)
+        self.assertEqual(pipeline.processed, 50)
+        self.assertEqual(pipeline.dropped, 0)
+
+    async def test_handler_failure_does_not_stop_later_events(self) -> None:
+        seen: list[bytes | str] = []
+
+        def handler(raw: bytes | str) -> None:
+            seen.append(raw)
+            if raw == "bad":
+                raise RuntimeError("boom")
+
+        pipeline = EventPipeline(handler, max_queue=4)
+        pipeline.start()
+        await pipeline.submit("first")
+        await pipeline.submit("bad")
+        await pipeline.submit("last")
+        await pipeline.aclose()
+        self.assertEqual(seen, ["first", "bad", "last"])
+        self.assertEqual(pipeline.processed, 3)
+
+    async def test_saturation_is_explicit_not_silent(self) -> None:
+        release = asyncio.Event()
+        started = asyncio.Event()
+
+        async def handler(_raw: bytes | str) -> None:
+            started.set()
+            await release.wait()
+
+        metrics = Metrics()
+        pipeline = EventPipeline(
+            handler,
+            metrics=metrics,
+            max_queue=1,
+            submit_timeout_s=0.05,
+        )
+        pipeline.start()
+        self.assertTrue(await pipeline.submit("blocker"))
+        await started.wait()
+        self.assertTrue(await pipeline.submit("queued"))
+        self.assertFalse(await pipeline.submit("overflow"))
+        self.assertEqual(pipeline.dropped, 1)
+        self.assertEqual(metrics.snapshot()["counters"]["events_dropped"], 1)
+        release.set()
+        await pipeline.aclose()
+        self.assertEqual(pipeline.processed, 2)
+
+
+class MetricsTests(unittest.TestCase):
+    """Bounded timing summaries and counters."""
+
+    def test_snapshot_percentiles_and_timer(self) -> None:
+        metrics = Metrics(max_samples=4)
+        for value in (1.0, 2.0, 3.0, 4.0, 5.0):
+            metrics.observe("handler_processing_ms", value)
+        metrics.increment("events_processed", 3)
+        metrics.gauge("event_queue_depth", 2)
+        with metrics.timer("persistence_latency_ms"):
+            pass
+        snap = metrics.snapshot()
+        timing = snap["timings"]["handler_processing_ms"]
+        self.assertEqual(timing["count"], 4)
+        self.assertEqual(timing["max_ms"], 5.0)
+        self.assertIn("p95_ms", timing)
+        self.assertEqual(snap["counters"]["events_processed"], 3)
+        self.assertEqual(snap["gauges"]["event_queue_depth"], 2.0)
+        self.assertEqual(snap["timings"]["persistence_latency_ms"]["count"], 1)

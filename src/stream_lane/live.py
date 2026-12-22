@@ -628,6 +628,7 @@ class LiveExecutionMixin:
 
         failure: LiveExecutionError | None = None
         fill: LiveFill | None = None
+        execute_started = time.perf_counter()
         try:
             fill = await self.live.execute_prepared(
                 prepared, before_broadcast=journal
@@ -647,6 +648,19 @@ class LiveExecutionMixin:
                 f"{type(exc).__name__}: {exc}",
             )
 
+        execute_elapsed_ms = (time.perf_counter() - execute_started) * 1000.0
+        metrics = getattr(self, "metrics", None)
+        if metrics is not None:
+            metrics.observe("execute_total_ms", execute_elapsed_ms)
+            if fill is not None:
+                if fill.sign_ms is not None:
+                    metrics.observe("sign_latency_ms", float(fill.sign_ms))
+                if fill.broadcast_ms is not None:
+                    metrics.observe("broadcast_latency_ms", float(fill.broadcast_ms))
+                accounted = float(fill.sign_ms or 0) + float(fill.broadcast_ms or 0)
+                metrics.observe(
+                    "confirmation_latency_ms", max(0.0, execute_elapsed_ms - accounted)
+                )
         if failure is not None:
             exc = failure
             ambiguous = exc.reason in {

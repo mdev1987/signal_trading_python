@@ -276,6 +276,13 @@ class QuoteHandlingMixin:
             "aggregator_impact_pct": aggregator.get("price_impact_pct"),
             "direct_impact_pct": direct.get("price_impact_pct"),
         }
+    def _record_quote_metrics(self, elapsed_ms: float | None) -> None:
+        """Record one quote latency sample for local performance reporting."""
+        metrics = getattr(self, "metrics", None)
+        if metrics is not None and elapsed_ms is not None:
+            metrics.observe("quote_latency_ms", float(elapsed_ms))
+            metrics.increment("quotes_total")
+
     async def _quote_entry(
         self,
         mint: str,
@@ -601,6 +608,7 @@ class QuoteHandlingMixin:
         route_locked = self._route_row("sell", row, direct_locked)
         if route_locked is not None:
             row["route_locked"] = route_locked
+        self._record_quote_metrics(row.get("ms"))
         self._append_quote(row)
         self._direct_snapshots.pop(position.mint, None)
         self._direct_locked_snapshots.pop(position.mint, None)

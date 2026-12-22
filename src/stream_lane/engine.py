@@ -6,7 +6,9 @@ from .shared import *  # noqa: F403
 from .persistence import PersistenceMixin
 from .notifications import NotificationMixin
 from .quote_handling import QuoteHandlingMixin
+from .events import EventPipeline
 from .live import LiveExecutionMixin
+from .metrics import Metrics
 
 
 class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin, LiveExecutionMixin):
@@ -112,6 +114,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self._last_msg_mono = 0.0
         self._last_migrate_mono = 0.0
         self._last_status_mono = time.monotonic()
+        self.metrics = Metrics()
+        self.event_pipeline: EventPipeline | None = None
     def handle_raw(self, raw: bytes | str) -> None:
         """Parse one raw feed frame and dispatch migration or trade events."""
         try:
@@ -1017,6 +1021,17 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             if count
         )
         LOGGER.info("          skips  %s", skips or "none")
+        perf = self.metrics.snapshot()
+        handler = (perf["timings"].get("handler_processing_ms") or {}).get("p95_ms")
+        queue_lag = (perf["timings"].get("queue_lag_ms") or {}).get("p99_ms")
+        persist = (perf["timings"].get("persistence_latency_ms") or {}).get("p95_ms")
+        if handler is not None or queue_lag is not None:
+            LOGGER.info(
+                "          perf   handler_p95=%s ms | queue_p99=%s ms | persist_p95=%s ms",
+                f"{handler:.3f}" if handler is not None else "n/a",
+                f"{queue_lag:.3f}" if queue_lag is not None else "n/a",
+                f"{persist:.3f}" if persist is not None else "n/a",
+            )
     def request_stop(self) -> None:
         """Signal the lane event loop to stop gracefully."""
         self._stop.set()
@@ -1134,6 +1149,12 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             self.release_instance_lock()
             raise
         self.log_banner()
+        self.event_pipeline = EventPipeline(
+            self.handle_raw,
+            metrics=self.metrics,
+            max_queue=4096,
+        )
+        self.event_pipeline.start()
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
         backoff = 1.0
@@ -1157,7 +1178,11 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                         )
                         backoff = 1.0
                         async for raw in websocket:
-                            self.handle_raw(raw)
+                            pipeline = self.event_pipeline
+                            if pipeline is not None:
+                                await pipeline.submit(raw)
+                            else:
+                                self.handle_raw(raw)
                             if self._stop.is_set():
                                 break
                             if self.config.max_seconds and (
@@ -1188,6 +1213,9 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             self._tick_task.cancel()
             await asyncio.gather(self._tick_task, return_exceptions=True)
             self._tick_task = None
+        if self.event_pipeline is not None:
+            await self.event_pipeline.aclose()
+            self.event_pipeline = None
         if (
             self.config.mode == "live"
             and self.config.live_close_on_stop
