@@ -10,6 +10,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from paper_bot.models import FillQuote, WSOL_MINT
 from stream_lane.engine import StreamMigrateLane
@@ -377,17 +378,117 @@ class ReplayEquivalenceTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = main([str(FIXTURE_PATH)])
         self.assertEqual(code, 0)
-        self.assertIn("archive replay equivalence: EQUIVALENT", out.getvalue())
+        output = out.getvalue()
+        self.assertIn("strategy equivalence: EQUIVALENT", output)
+        self.assertIn("archive integrity: CLEAN", output)
+        self.assertIn("replay validation: PASS", output)
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = main([str(FIXTURE_PATH), "--json", "--max-events", "5"])
         self.assertEqual(code, 0)
         payload = json.loads(out.getvalue())
-        self.assertTrue(payload["equivalent"])
+        self.assertTrue(payload["validation_passed"])
+        self.assertTrue(payload["strategy_equivalent"])
+        self.assertTrue(payload["archive_integrity"]["clean"])
+        self.assertTrue(payload["archive_integrity"]["acceptable"])
+        self.assertFalse(payload["archive_integrity"]["allow_dirty"])
+        self.assertEqual(payload["archive_integrity"]["parse_errors"], 0)
+        self.assertEqual(payload["archive_integrity"]["non_objects"], 0)
         self.assertEqual(payload["lane"]["messages_seen"], 5)
         self.assertEqual(payload["reference"]["messages_seen"], 5)
         self.assertEqual(payload["mismatches"], [])
+
+    def test_cli_rejects_dirty_archive_unless_allow_dirty(self) -> None:
+        fixture_lines = [
+            line
+            for line in FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            malformed = Path(tmp) / "malformed.jsonl"
+            malformed.write_text(
+                "\n".join(fixture_lines + ["{torn json"]) + "\n",
+                encoding="utf-8",
+            )
+            non_object = Path(tmp) / "non_object.jsonl"
+            non_object.write_text(
+                "\n".join(fixture_lines + ["[1, 2, 3]"]) + "\n",
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(malformed)])
+            self.assertEqual(code, 1)
+            output = out.getvalue()
+            self.assertIn("strategy equivalence: EQUIVALENT", output)
+            self.assertIn("archive integrity: DIRTY", output)
+            self.assertIn("parse_errors=1", output)
+            self.assertIn("replay validation: FAIL", output)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(malformed), "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["strategy_equivalent"])
+            self.assertFalse(payload["validation_passed"])
+            self.assertFalse(payload["archive_integrity"]["clean"])
+            self.assertFalse(payload["archive_integrity"]["acceptable"])
+            self.assertEqual(payload["archive_integrity"]["parse_errors"], 1)
+            self.assertEqual(payload["archive_integrity"]["non_objects"], 0)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(malformed), "--json", "--allow-dirty"])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["strategy_equivalent"])
+            self.assertTrue(payload["validation_passed"])
+            self.assertFalse(payload["archive_integrity"]["clean"])
+            self.assertTrue(payload["archive_integrity"]["allow_dirty"])
+            self.assertTrue(payload["archive_integrity"]["acceptable"])
+            self.assertTrue(payload["archive_integrity"]["partial"])
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(non_object), "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["strategy_equivalent"])
+            self.assertFalse(payload["validation_passed"])
+            self.assertFalse(payload["archive_integrity"]["clean"])
+            self.assertEqual(payload["archive_integrity"]["parse_errors"], 0)
+            self.assertEqual(payload["archive_integrity"]["non_objects"], 1)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(non_object), "--allow-dirty"])
+            self.assertEqual(code, 0)
+            output = out.getvalue()
+            self.assertIn("archive integrity: DIRTY", output)
+            self.assertIn("partial archive", output)
+            self.assertIn("replay validation: PASS (partial archive)", output)
+
+    def test_reference_reducer_detects_production_formula_regression(self) -> None:
+        events = _fixture_events()
+        with tempfile.TemporaryDirectory() as tmp:
+            config = frozen_v8_printcap10_config(Path(tmp))
+            with mock.patch(
+                "stream_lane.engine.trade_return",
+                return_value=(0.0, 0.0),
+            ):
+                lane, reference = replay_pair(events, config)
+        mismatches = compare_replays(reference, lane)
+        self.assertTrue(mismatches)
+        self.assertTrue(
+            any(
+                item["scope"] == "trade"
+                and item["field"] in {"return_pct", "pnl_sol"}
+                for item in mismatches
+            )
+        )
 
 
 class PaperReplayLifecycleTests(unittest.IsolatedAsyncioTestCase):

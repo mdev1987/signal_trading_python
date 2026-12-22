@@ -183,7 +183,11 @@ PYTHONPATH=src .venv/bin/python -m stream_lane.replay \
   /path/to/PumpAPI_Replay_Zst/2026-11-22/10.jsonl.zst --json
 ```
 
-The command exits non-zero on any divergence. Regression tests in
+The command exits non-zero on strategy divergence. Archive integrity is
+validated separately: malformed JSON lines or non-object JSON rows make the
+command exit non-zero even when strategy outputs match, and both statuses are
+reported in text and JSON output. Use `--allow-dirty` only for explicit
+partial-archive analysis. Regression tests in
 `tests/test_replay_validation.py` also pin fixture trades/PnL, deterministic
 repeat runs, restart equivalence from a persisted open-position checkpoint,
 and deterministic offline Jupiter quote replay.

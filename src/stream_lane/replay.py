@@ -30,6 +30,10 @@ Run over plain or zstd-compressed JSONL archives (zstd requires the optional
 
     PYTHONPATH=src python -m stream_lane.replay path/to/archive.jsonl
     PYTHONPATH=src python -m stream_lane.replay day/10.jsonl.zst --json
+
+Archive integrity is part of validation: malformed JSON lines and non-object
+JSON rows make the command exit non-zero even when strategy outputs match.
+Use ``--allow-dirty`` only for explicit partial-archive analysis.
 """
 
 from __future__ import annotations
@@ -45,17 +49,95 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from .constants import WSOL_MINT
-from .helpers import (
-    _dumps,
-    _loads,
-    canonical_notional_sol,
-    is_liquidity_candidate,
-    pick_exit_price,
-    to_float,
-    trade_return,
-)
+from .helpers import _dumps, _loads
 from .models import LaneConfig, PendingEntry, Position
+
+# Explicit constants/formulas for the independent reference reducer. Keeping
+# these local (not imported from the production helpers) lets equivalence
+# checks detect a regression in the shared strategy implementation.
+_REFERENCE_WSOL_MINT = "So11111111111111111111111111111111111111112"
+_REFERENCE_RETURN_CAP = 9.99
+
+
+def _reference_to_float(value: Any) -> float | None:
+    """Reference numeric parser matching the frozen feed contract."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(result):
+        return None
+    return result
+
+
+def _reference_canonical_notional(event: dict[str, Any]) -> float | None:
+    """Reference SOL notional of one trade print (WSOL quote or conversion)."""
+    quote_amount = _reference_to_float(event.get("quoteAmount"))
+    quote_mint = event.get("quoteMint")
+    quote_price = _reference_to_float(event.get("quotePriceSol"))
+    if quote_amount is not None and quote_amount > 0:
+        if quote_mint == _REFERENCE_WSOL_MINT:
+            return quote_amount
+        if quote_price is not None and quote_price > 0:
+            return quote_amount * quote_price
+    token_amount = _reference_to_float(event.get("tokenAmount"))
+    price_sol = _reference_to_float(event.get("priceSol"))
+    if token_amount and price_sol:
+        return token_amount * price_sol
+    return None
+
+
+def _reference_liquidity_eligible(
+    liquidity_sol: float | None,
+    pool: str | None,
+    *,
+    min_liquidity_sol: float,
+    allowed_pools: frozenset[str],
+) -> bool:
+    """Reference migration liquidity and pool-allowlist gate."""
+    return (
+        liquidity_sol is not None
+        and liquidity_sol >= min_liquidity_sol
+        and (pool or "") in allowed_pools
+    )
+
+
+def _reference_pick_exit_price(
+    prints: Iterable[tuple[int, float]],
+    deadline_ms: int,
+    *,
+    freshness_ms: int,
+) -> float | None:
+    """Reference latest in-window print, or None when stale/missing."""
+    best: tuple[int, float] | None = None
+    for ts, px in prints:
+        if ts <= deadline_ms and (best is None or ts >= best[0]):
+            best = (ts, px)
+    if best is None or deadline_ms - best[0] > freshness_ms:
+        return None
+    return best[1]
+
+
+def _reference_trade_return(
+    entry_px: float,
+    exit_px: float | None,
+    *,
+    fee: float,
+    notional_sol: float,
+) -> tuple[float, float]:
+    """Reference fee/slippage PnL formula for one closed paper trade."""
+    if entry_px <= 0:
+        raise ValueError("entry_px must be positive")
+    if exit_px is None or exit_px <= 0:
+        return -1.0, -notional_sol
+    ret = min(exit_px / entry_px - 1.0, _REFERENCE_RETURN_CAP)
+    pnl = notional_sol * (
+        (1.0 + ret) * (1.0 - fee) / (1.0 + fee) - 1.0
+    )
+    return ret, pnl
+
 
 # Fields compared between the lane trades and the reference reducer.
 TRADE_COMPARE_FIELDS: tuple[str, ...] = (
@@ -180,19 +262,18 @@ class _ReferenceReducer:
         if not mint or not isinstance(trigger_ts, int):
             return
         self.migrations_seen += 1
-        liquidity = to_float(event.get("quoteInPool"))
+        liquidity = _reference_to_float(event.get("quoteInPool"))
         pool = str(event.get("pool") or "")
         quote_mint = event.get("quoteMint")
-        mcap = to_float(event.get("marketCapSol"))
-        if quote_mint != WSOL_MINT:
+        mcap = _reference_to_float(event.get("marketCapSol"))
+        if quote_mint != _REFERENCE_WSOL_MINT:
             self._skip("non_wsol_quote")
             return
-        if not is_liquidity_candidate(
+        if not _reference_liquidity_eligible(
             liquidity,
             pool,
             min_liquidity_sol=self.config.min_liquidity_sol,
             allowed_pools=self.config.allowed_pools,
-            quote_mint=quote_mint,
         ):
             self._skip("liquidity_or_pool")
             return
@@ -215,7 +296,7 @@ class _ReferenceReducer:
     def _on_trade(self, event: dict[str, Any]) -> None:
         mint = event.get("mint")
         ts = event.get("timestamp")
-        px = to_float(event.get("priceSol"))
+        px = _reference_to_float(event.get("priceSol"))
         if not mint or not isinstance(ts, int) or px is None or px <= 0:
             return
         position = self.positions.get(mint)
@@ -226,7 +307,7 @@ class _ReferenceReducer:
                 position.last_ts = ts
         if event.get("action") != "buy":
             return
-        notional = canonical_notional_sol(event)
+        notional = _reference_canonical_notional(event)
         if notional is None:
             return
         pending = self.pending.get(mint)
@@ -291,13 +372,13 @@ class _ReferenceReducer:
             deadline = position.entry_ts + self.config.horizon_ms
             if now_ms < deadline:
                 continue
-            exit_px = pick_exit_price(
+            exit_px = _reference_pick_exit_price(
                 position.prints,
                 deadline,
                 freshness_ms=self.config.freshness_ms,
             )
             reason = "horizon" if exit_px is not None else "write_off"
-            ret, pnl = trade_return(
+            ret, pnl = _reference_trade_return(
                 position.entry_px,
                 exit_px,
                 fee=self.config.fee,
@@ -751,12 +832,34 @@ def _summary_payload(summary: ReplaySummary) -> dict[str, Any]:
     return payload
 
 
+def _archive_integrity(
+    stats: dict[str, int],
+    *,
+    allow_dirty: bool,
+) -> dict[str, Any]:
+    """Separate archive input integrity from strategy replay equivalence."""
+    parse_errors = int(stats.get("parse_errors", 0))
+    non_objects = int(stats.get("non_objects", 0))
+    lines = int(stats.get("lines", 0))
+    clean = parse_errors == 0 and non_objects == 0
+    return {
+        "clean": clean,
+        "lines": lines,
+        "parse_errors": parse_errors,
+        "non_objects": non_objects,
+        "allow_dirty": bool(allow_dirty),
+        "acceptable": clean or bool(allow_dirty),
+        "partial": bool(allow_dirty) and not clean,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the archive replay-equivalence CLI parser."""
     parser = argparse.ArgumentParser(
         description=(
             "Replay recorded PumpAPI events through the standalone paper lane "
-            "and the frozen reference reducer; exit non-zero on divergence."
+            "and the frozen reference reducer; exit non-zero on divergence "
+            "or dirty archive input."
         )
     )
     parser.add_argument(
@@ -774,6 +877,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print machine-readable JSON instead of text",
+    )
+    parser.add_argument(
+        "--allow-dirty",
+        action="store_true",
+        help=(
+            "allow malformed/non-object archive lines to be skipped for "
+            "explicit partial-archive analysis (integrity still reported dirty)"
+        ),
     )
     return parser
 
@@ -800,12 +911,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         config = frozen_v8_printcap10_config(Path(tmp))
         lane, reference = replay_pair(event_iter, config)
     mismatches = compare_replays(reference, lane)
-    equivalent = not mismatches
+    strategy_equivalent = not mismatches
+    integrity = _archive_integrity(stats, allow_dirty=args.allow_dirty)
+    validation_passed = strategy_equivalent and bool(integrity["acceptable"])
     if args.json:
         print(
             json.dumps(
                 {
-                    "equivalent": equivalent,
+                    "validation_passed": validation_passed,
+                    "strategy_equivalent": strategy_equivalent,
+                    "archive_integrity": integrity,
                     "files": [str(path) for path in files],
                     "input": stats,
                     "lane": _summary_payload(lane),
@@ -819,9 +934,32 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
     else:
         print(
-            "archive replay equivalence: "
-            + ("EQUIVALENT" if equivalent else "MISMATCH")
+            "strategy equivalence: "
+            + ("EQUIVALENT" if strategy_equivalent else "MISMATCH")
         )
+        integrity_line = (
+            ("CLEAN" if integrity["clean"] else "DIRTY")
+            + f" (lines={integrity['lines']} "
+            + f"parse_errors={integrity['parse_errors']} "
+            + f"non_objects={integrity['non_objects']})"
+        )
+        if not integrity["clean"] and integrity["allow_dirty"]:
+            integrity_line += "; accepted via --allow-dirty (partial archive)"
+        print(f"archive integrity: {integrity_line}")
+        if validation_passed:
+            result = "PASS"
+            if integrity["partial"]:
+                result += " (partial archive)"
+        else:
+            reasons: list[str] = []
+            if not strategy_equivalent:
+                reasons.append("strategy mismatch")
+            if not integrity["acceptable"]:
+                reasons.append(
+                    "dirty archive input; use --allow-dirty for partial analysis"
+                )
+            result = "FAIL (" + "; ".join(reasons) + ")"
+        print(f"replay validation: {result}")
         print(
             f"files={len(files)} lines={stats.get('lines', 0)} "
             f"parse_errors={stats.get('parse_errors', 0)} "
@@ -839,7 +977,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             )
         if len(mismatches) > 20:
             print(f"... {len(mismatches) - 20} more mismatches")
-    return 0 if equivalent else 1
+    return 0 if validation_passed else 1
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI entry point
