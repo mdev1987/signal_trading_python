@@ -2,7 +2,7 @@
 
 A standalone Python project containing only the running **v8-printcap10** strategy and the code it depends on: PumpAPI migration/trade ingestion, Jupiter Swap API V2 quoting and live swapping, PIT RugCheck/Helius/CabalSpy snapshots, SQLite-free JSON/JSONL persistence, and Telegram notifications.
 
-Source of truth: the live-running lane on the VPS (`stream-migrate` at commit `e0624ea`). Research scripts, replay tools, old docs, old bot lanes and unrelated packages are intentionally omitted.
+Source of truth: the deployed paper lane on the VPS (`stream-migrate`), which tracks the `main` branch of this standalone project. Research scripts, replay tools, old docs, old bot lanes and unrelated packages are intentionally omitted.
 
 ## Strategy in one screen
 
@@ -20,7 +20,23 @@ Source of truth: the live-running lane on the VPS (`stream-migrate` at commit `e
 
 ```text
 src/
-  stream_migrate_lane.py    # lane event loop, strategy, persistence, paper/live wiring
+  stream_migrate_lane.py    # compatibility facade, CLI parser and entry point
+  stream_lane/
+    engine.py               # lane orchestration, event loop, run/shutdown
+    events.py               # bounded ordered EventPipeline, failure handling
+    feed_health.py          # fail-closed feed health state machine
+    metrics.py              # bounded latency/throughput metrics
+    storage.py              # atomic JSON writes and durable JSONL appends
+    models.py               # LaneConfig, Position, PendingEntry
+    constants.py            # frozen v8-printcap10 strategy constants
+    helpers.py              # pure strategy calculations and JSON helpers
+    formatting.py           # Telegram message formatting
+    filters.py              # RugCheck/Helius/CabalSpy PIT snapshots
+    quote_handling.py       # Jupiter quote handling and direct shadows
+    persistence.py          # state, trades, summary, resume recovery
+    notifications.py        # Telegram lifecycle notifications
+    live.py                 # live execution, reconciliation, close/reclaim
+    shared.py               # shared re-exports for compatibility
   config.py                 # LANE_* environment defaults for CLI flags
   execution_simulator.py    # direct-pool reserve parser and shadow pricing
   key_crypto.py             # password-encrypted wallet key envelope
@@ -30,14 +46,52 @@ src/
     quotes.py               # Jupiter read-only quote client + metadata resolver
     execution.py            # Jupiter live order/sign/execute + Solana RPC helpers
     notifier.py             # best-effort Telegram reporter
+benchmarks/
+  profile_lane.py           # synthetic local event-processing benchmark
+  baseline_metrics.json     # pre-optimization baseline results
+  optimized_metrics.json    # recorded optimized results
+tests/                      # unit, pipeline, feed-health, execution and replay tests
 README.md
 .env.example                # full configuration template (secrets blank)
 .env                        # local running configuration (chmod 600, never commit)
 pyproject.toml
-oxfile.toml                # paper app definition for oxmgr
-oxfile.canary.toml         # pre-registered live-canary app definition (not started)
-tests/test_canary_gate.py  # canary preset/guard regression checks
+uv.lock                     # pinned dependency resolution (including dev tools)
+oxfile.toml                 # paper app definition for oxmgr
+oxfile.canary.toml          # pre-registered live-canary definition (not approved/started)
 ```
+
+## Event pipeline and feed safety
+
+WebSocket frames enter a bounded FIFO `EventPipeline`; one consumer processes
+frames in arrival order. The receiver records both a local monotonic receipt
+time (for latency metrics) and wall-clock reception time (for stale-event
+checks). Strategy event-time rules are unchanged, but migrations and first
+prints older than the configured entry window at receipt are rejected after a
+reconnect so buffered/replayed events cannot initiate stale entries.
+
+The pipeline fails closed:
+
+- Queue overflow marks the pipeline unusable and returns `False`; the lane
+  blocks new entries, clears non-in-flight pending candidates and requires a
+  fresh pipeline after reconnect.
+- Unexpected handler errors are critical: the consumer stops, queued frames are
+  discarded, and feed health becomes `unhealthy`. Only explicit
+  `RecoverableEventError` instances are skipped while processing continues.
+- Pipeline readiness includes consumer-task liveness; a dead/cancelled consumer
+  cannot report `accepting=True`.
+- Malformed JSON or non-object frames are critical (`malformed_frame`) and are
+  counted in failure metrics; unknown valid event actions are ignored and
+  counted separately.
+- Feed health is a `healthy → unhealthy → recovering → healthy` state machine.
+  WebSocket exceptions and normal remote closures both mark the feed unhealthy,
+  preserve in-flight live orders for reconciliation, abort the old pipeline,
+  and apply reconnect backoff. Recovery completes only after a fresh pipeline
+  is running and a new WebSocket connection is verified.
+
+Persistence uses atomic replace plus `fsync` for `state.json`/`summary.json`
+and durable synchronous appends for critical journals (`trades.jsonl`,
+`intents.jsonl`). `stream_lane/metrics.py` records handler/queue/quote/live and
+persistence latency snapshots; the lane status log prints p95/p99 values.
 
 ## Install
 
@@ -51,11 +105,10 @@ pip install -U pip
 pip install -e .
 ```
 
-Or with `uv`:
+Or with `uv` (recommended; uses `uv.lock` and installs dev test tools):
 
 ```bash
-uv venv
-uv pip install -e .
+uv sync
 ```
 
 ## Configure
@@ -73,6 +126,33 @@ Precedence matches the Python lane:
 ```text
 CLI flag > process environment > .env file > built-in default
 ```
+
+## Tests and benchmark
+
+The official test command is pytest (all tests also use standard unittest
+classes where practical):
+
+```bash
+uv sync --dev
+uv run pytest -q
+```
+
+Without `uv`:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m pytest -q
+```
+
+Run the synthetic local event-processing benchmark (external quote/filter
+services disabled; this measures local parsing/state handling only, not
+real-world Jupiter/RPC latency):
+
+```bash
+PYTHONPATH=src .venv/bin/python benchmarks/profile_lane.py
+```
+
+Recorded baseline vs optimized synthetic metrics live in
+`benchmarks/baseline_metrics.json` and `benchmarks/optimized_metrics.json`.
 
 ## Run the paper lane (matches VPS)
 
@@ -98,7 +178,10 @@ Do not point two processes at the same run directory. `lane.lock` enforces one p
 
 ## Run live (opt-in twice)
 
-Live mode is implemented and live-ready, but intentionally disabled by default. Enable only with a dedicated wallet, a separate live run directory, and explicit operator approval:
+Live mode is implemented but **not approved for live execution** pending full
+regression/replay validation, persistence/recovery review and operational
+sign-off. It is intentionally disabled by default. Enable only with a dedicated
+wallet, a separate live run directory, and explicit operator approval:
 
 1. Configure `SOLANA_RPC_URL`, and either `SOLANA_PRIVATE_KEY` or `SOLANA_PRIVATE_KEY_ENC` + `SOLANA_KEY_PASSWORD`.
 2. Set `LIVE_TRADING_ENABLED=1` in `.env`.
@@ -132,8 +215,10 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `LANE_NOTIFY=1`).
 ## Canary gate readiness
 
 The standalone project includes the pre-registered v8 live-canary preset and a
-separate oxmgr definition (`oxfile.canary.toml`). It is **ready to launch** but
-is **not armed or started** by the paper deployment.
+separate oxmgr definition (`oxfile.canary.toml`). It is **pre-registered only**:
+it is **not approved for launch**, **not armed** and **not started** by the
+paper deployment. Complete validation and the activation checklist below
+before considering any live canary.
 
 The canary preset pins:
 
@@ -173,10 +258,10 @@ Activation checklist (all required before real funds are used):
 - [ ] Never run the paper and canary apps against the same run directory; the
       canary must use its own directory and app.
 
-Verify the preset/gates locally before launch:
+Verify the preset/gates locally before any launch consideration:
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+uv run pytest -q
 ```
 
 Then, only when the checklist is complete and the operator is ready:
@@ -187,8 +272,9 @@ oxmgr apply oxfile.canary.toml
 oxmgr status stream-migrate-canary
 ```
 
-The canary runs with real funds when armed. Keep `LIVE_TRADING_ENABLED=0` in
-the paper `.env`; do not copy live key material into the paper lane.
+The canary would run with real funds when armed. Keep
+`LIVE_TRADING_ENABLED=0` in the paper `.env`; do not copy live key material
+into the paper lane until live execution is explicitly approved.
 
 ## Notes
 
