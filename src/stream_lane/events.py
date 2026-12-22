@@ -12,6 +12,7 @@ as :class:`RecoverableEventError` are allowed to skip a frame and continue.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from typing import Any, Callable
 
@@ -45,7 +46,19 @@ class EventPipeline:
         self.max_queue = max(1, int(max_queue))
         self._submit_timeout_s = max(0.05, float(submit_timeout_s))
         self._on_critical_error = on_critical_error
-        self._queue: asyncio.Queue[tuple[bytes | str, float] | None] = (
+        self._handler_accepts_received = False
+        try:
+            parameters = inspect.signature(handler).parameters
+            self._handler_accepts_received = (
+                "received_at_ms" in parameters
+                or any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+            )
+        except (TypeError, ValueError):
+            self._handler_accepts_received = False
+        self._queue: asyncio.Queue[tuple[bytes | str, float, int] | None] = (
             asyncio.Queue(maxsize=self.max_queue)
         )
         self._task: asyncio.Task[None] | None = None
@@ -70,12 +83,19 @@ class EventPipeline:
         return self._closed
 
     @property
+    def consumer_alive(self) -> bool:
+        """True only while the ordered consumer task is actually running."""
+        task = self._task
+        return task is not None and not task.done()
+
+    @property
     def accepting(self) -> bool:
         """True only when the pipeline can accept and process new frames."""
         return (
             not self._closed
             and not self.overflowed
             and self.critical_error is None
+            and self.consumer_alive
         )
 
     def start(self) -> None:
@@ -89,10 +109,11 @@ class EventPipeline:
             self.metrics.increment("events_rejected")
             return False
         received = time.perf_counter()
+        received_at_ms = int(time.time() * 1000)
         self.metrics.increment("events_received")
         try:
             await asyncio.wait_for(
-                self._queue.put((raw, received)),
+                self._queue.put((raw, received, received_at_ms)),
                 timeout=self._submit_timeout_s,
             )
         except asyncio.TimeoutError:
@@ -138,14 +159,17 @@ class EventPipeline:
             if item is None:
                 self._queue.task_done()
                 return
-            raw, received = item
+            raw, received, received_at_ms = item
             now = time.perf_counter()
             self.metrics.observe("queue_lag_ms", (now - received) * 1000.0)
             self.metrics.gauge("event_queue_depth", self._queue.qsize())
             started = time.perf_counter()
             critical = False
             try:
-                result = self._handler(raw)
+                if self._handler_accepts_received:
+                    result = self._handler(raw, received_at_ms=received_at_ms)
+                else:
+                    result = self._handler(raw)
                 if asyncio.iscoroutine(result):
                     await result
             except RecoverableEventError as exc:

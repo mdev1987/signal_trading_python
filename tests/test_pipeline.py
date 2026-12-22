@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 
 from stream_lane.events import EventPipeline, RecoverableEventError
@@ -154,6 +155,42 @@ class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
             await pipeline.submit(f"async-{index}")
         await pipeline.aclose()
         self.assertEqual(seen, [f"async-{index}" for index in range(10)])
+
+
+    async def test_unexpected_consumer_cancellation_marks_not_accepting(self) -> None:
+        seen: list[bytes | str] = []
+        metrics = Metrics()
+        pipeline = EventPipeline(seen.append, metrics=metrics, max_queue=4)
+        pipeline.start()
+        self.assertTrue(pipeline.consumer_alive)
+        self.assertTrue(pipeline.accepting)
+        task = pipeline._task
+        assert task is not None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(pipeline.consumer_alive)
+        self.assertFalse(pipeline.accepting)
+        self.assertFalse(await pipeline.submit("after-cancel"))
+        self.assertGreaterEqual(
+            metrics.snapshot()["counters"].get("events_rejected", 0), 1
+        )
+        await pipeline.abort()
+
+    async def test_handler_receives_frame_reception_time(self) -> None:
+        received: list[tuple[bytes | str, int]] = []
+
+        def handler(raw: bytes | str, *, received_at_ms: int) -> None:
+            received.append((raw, received_at_ms))
+
+        pipeline = EventPipeline(handler, max_queue=4)
+        pipeline.start()
+        before = int(time.time() * 1000)
+        self.assertTrue(await pipeline.submit("timed"))
+        await pipeline.aclose()
+        after = int(time.time() * 1000)
+        self.assertEqual(received[0][0], "timed")
+        self.assertGreaterEqual(received[0][1], before)
+        self.assertLessEqual(received[0][1], after)
 
 
 class FeedHealthTests(unittest.TestCase):

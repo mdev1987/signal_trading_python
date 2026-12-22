@@ -293,11 +293,33 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             reason = "event_handler_error"
         elif pipeline.closed:
             reason = "event_pipeline_closed"
+        elif not pipeline.consumer_alive:
+            reason = "event_consumer_dead"
         else:
             reason = "event_submit_rejected"
         self._mark_feed_unhealthy(reason)
         return False
-    def handle_raw(self, raw: bytes | str) -> None:
+    def _entry_event_is_stale(
+        self, event_ts: int, received_at_ms: int | None
+    ) -> bool:
+        """Reject buffered/replayed entry events older than the entry window.
+
+        Event-time ordering inside the strategy is unchanged; this guard only
+        uses the local frame reception timestamp to prevent a stale migration
+        or first print delivered after reconnect from opening a new position.
+        Direct ``handle_raw`` callers that do not supply a reception time keep
+        the original event-time-only behavior.
+        """
+        if received_at_ms is None:
+            return False
+        window = self.config.entry_window_ms
+        if window <= 0:
+            return False
+        return received_at_ms - event_ts > window
+
+    def handle_raw(
+        self, raw: bytes | str, *, received_at_ms: int | None = None
+    ) -> None:
         """Parse one raw feed frame and dispatch migration or trade events."""
         try:
             event = _loads(raw)
@@ -313,12 +335,14 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self._last_msg_mono = time.monotonic()
         action = event.get("action")
         if action == "migrate":
-            self._on_migrate(event)
+            self._on_migrate(event, received_at_ms=received_at_ms)
         elif action in ("buy", "sell"):
-            self._on_trade(event)
+            self._on_trade(event, received_at_ms=received_at_ms)
         else:
             self.metrics.increment("unknown_event_types")
-    def _on_migrate(self, event: dict[str, Any]) -> None:
+    def _on_migrate(
+        self, event: dict[str, Any], *, received_at_ms: int | None = None
+    ) -> None:
         """Process a migration trigger through recorder, gate checks and candidate creation."""
         mint = event.get("mint")
         trigger_ts = event.get("timestamp")
@@ -326,6 +350,9 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             return
         self.migrations_seen += 1
         self._last_migrate_mono = time.monotonic()
+        if self._entry_event_is_stale(trigger_ts, received_at_ms):
+            self.skips["stale_migration"] += 1
+            return
         liquidity = to_float(event.get("quoteInPool"))
         pool = str(event.get("pool") or "")
         quote_mint = event.get("quoteMint")
@@ -392,7 +419,9 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             liquidity,
             f"{mcap:.1f} SOL" if mcap is not None else "n/a",
         )
-    def _on_trade(self, event: dict[str, Any]) -> None:
+    def _on_trade(
+        self, event: dict[str, Any], *, received_at_ms: int | None = None
+    ) -> None:
         """Process a trade print for open-position marks or first-print entry acceptance."""
         mint = event.get("mint")
         ts = event.get("timestamp")
@@ -426,6 +455,12 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         if pending.accepted_ts is not None:
             # A print was already accepted and its quote is resolving; later
             # prints (including ones past the deadline) must not expire it.
+            return
+        if self._entry_event_is_stale(ts, received_at_ms):
+            self.skips["stale_first_print"] += 1
+            return
+        if received_at_ms is not None and received_at_ms > pending.expires_ts:
+            self._expire(pending)
             return
         deadline_ts = pending.trigger_ts + (
             self.config.entry_deadline_ms

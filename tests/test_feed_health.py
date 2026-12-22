@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -15,11 +16,13 @@ from stream_lane.events import EventPipeline
 from stream_lane.models import LaneConfig
 
 
-def _migrate(mint: str = "MINT") -> dict:
+def _migrate(mint: str = "MINT", ts: int | None = None) -> dict:
+    if ts is None:
+        ts = 1_000_000
     return {
         "action": "migrate",
         "mint": mint,
-        "timestamp": 1_000_000,
+        "timestamp": ts,
         "quoteInPool": 40.0,
         "quoteMint": WSOL_MINT,
         "pool": "pump-amm",
@@ -29,11 +32,13 @@ def _migrate(mint: str = "MINT") -> dict:
     }
 
 
-def _buy(mint: str = "MINT") -> dict:
+def _buy(mint: str = "MINT", ts: int | None = None) -> dict:
+    if ts is None:
+        ts = 1_000_050
     return {
         "action": "buy",
         "mint": mint,
-        "timestamp": 1_000_050,
+        "timestamp": ts,
         "priceSol": 0.01,
         "tokenAmount": 100.0,
         "quoteAmount": 1.0,
@@ -389,6 +394,65 @@ class FeedHealthLaneTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 lane.metrics.snapshot()["counters"]["unknown_event_types"], 1
             )
+
+
+    async def test_dead_consumer_blocks_entries_until_fresh_pipeline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _lane(tmp)
+            lane.handle_raw(json.dumps(_migrate("MINT-A")))
+            pipeline = lane._create_event_pipeline()
+            pipeline.start()
+            lane.event_pipeline = pipeline
+            await asyncio.sleep(0)
+            task = pipeline._task
+            assert task is not None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.assertFalse(pipeline.consumer_alive)
+            self.assertFalse(pipeline.accepting)
+
+            self.assertFalse(await lane._submit_event("frame"))
+            self.assertEqual(lane.feed_health.state, "unhealthy")
+            self.assertEqual(lane.feed_health.reason, "event_consumer_dead")
+            self.assertEqual(lane.pending, {})
+
+            await _recover(lane)
+            self.assertTrue(lane.feed_health.healthy)
+            self.assertIsNot(lane.event_pipeline, pipeline)
+            assert lane.event_pipeline is not None
+            self.assertTrue(lane.event_pipeline.consumer_alive)
+            self.assertTrue(lane.event_pipeline.accepting)
+            lane.handle_raw(json.dumps(_migrate("MINT-B")))
+            self.assertIn("MINT-B", lane.pending)
+            await lane.shutdown()
+
+    def test_stale_migration_and_first_print_rejected_by_reception_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _lane(tmp)
+            now = int(time.time() * 1000)
+            old = now - 60_000
+            lane.handle_raw(
+                json.dumps(_migrate("OLD", ts=old)), received_at_ms=now
+            )
+            self.assertEqual(lane.pending, {})
+            self.assertEqual(lane.skips["stale_migration"], 1)
+
+            lane.handle_raw(
+                json.dumps(_migrate("MINT", ts=now)), received_at_ms=now
+            )
+            self.assertIn("MINT", lane.pending)
+            lane.handle_raw(
+                json.dumps(_buy("MINT", ts=now - 60_000)), received_at_ms=now
+            )
+            self.assertIn("MINT", lane.pending)
+            self.assertEqual(lane.skips["stale_first_print"], 1)
+            self.assertEqual(lane.positions, {})
+
+            # A fresh event-time sequence still opens normally.
+            lane.handle_raw(
+                json.dumps(_buy("MINT", ts=now + 50)), received_at_ms=now + 60
+            )
+            self.assertIn("MINT", lane.positions)
 
 
 if __name__ == "__main__":

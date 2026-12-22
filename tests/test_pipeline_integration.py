@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -44,12 +45,14 @@ class _FakeWebSocket:
         return iterator()
 
 
-def _migrate(mint: str = "MINT") -> str:
+def _migrate(mint: str = "MINT", ts: int | None = None) -> str:
+    if ts is None:
+        ts = int(time.time() * 1000)
     return json.dumps(
         {
             "action": "migrate",
             "mint": mint,
-            "timestamp": 1_000_000,
+            "timestamp": ts,
             "quoteInPool": 40.0,
             "quoteMint": WSOL_MINT,
             "pool": "pump-amm",
@@ -60,12 +63,14 @@ def _migrate(mint: str = "MINT") -> str:
     )
 
 
-def _buy(mint: str = "MINT") -> str:
+def _buy(mint: str = "MINT", ts: int | None = None) -> str:
+    if ts is None:
+        ts = int(time.time() * 1000)
     return json.dumps(
         {
             "action": "buy",
             "mint": mint,
-            "timestamp": 1_000_050,
+            "timestamp": ts,
             "priceSol": 0.01,
             "tokenAmount": 100.0,
             "quoteAmount": 1.0,
@@ -327,6 +332,42 @@ class PipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(lane.pending, {})
             self.assertTrue(lane.feed_health.healthy)
             self.assertEqual(lane.feed_health.recoveries, 1)
+
+
+    async def test_reconnect_rejects_old_migration_and_first_print(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False, notify=False),
+                {},
+            )
+            lane.log_banner = lambda: None  # type: ignore[method-assign]
+            lane._feed_reconnect_initial_backoff_s = 0.01
+            lane._feed_reconnect_max_backoff_s = 0.02
+            connects = {"count": 0}
+            old = int(time.time() * 1000) - 60_000
+
+            def fake_connect(*_args: object, **_kwargs: object) -> _FakeWebSocket:
+                connects["count"] += 1
+                if connects["count"] == 1:
+                    # Normal closure with no frames, then reconnect.
+                    return _FakeWebSocket([], None)
+                return _FakeWebSocket(
+                    [
+                        _migrate("OLD", ts=old),
+                        _buy("OLD", ts=old + 50),
+                    ],
+                    lane._stop.set,
+                )
+
+            with mock.patch.object(engine_module.websockets, "connect", fake_connect):
+                await asyncio.wait_for(lane.run(), timeout=3.0)
+
+            self.assertEqual(connects["count"], 2)
+            self.assertTrue(lane.feed_health.healthy)
+            self.assertEqual(lane.feed_health.recoveries, 1)
+            self.assertEqual(lane.pending, {})
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(lane.skips["stale_migration"], 1)
 
 
 if __name__ == "__main__":
