@@ -606,6 +606,8 @@ class PersistenceMixin:
             "mode": self.config.mode,
             "updated_at": int(time.time() * 1000),
             "live_blocked_reason": self.live_blocked_reason,
+            "feed_health": self.feed_health.state,
+            "feed_block_reason": self.feed_health.reason,
             "strategy": self.strategy_config(),
             "first_print_accepted": self.first_print_accepted,
             "skips": dict(self.skips),

@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import unittest
 
-from stream_lane.events import EventPipeline
+from stream_lane.events import EventPipeline, RecoverableEventError
+from stream_lane.feed_health import FeedHealth
 from stream_lane.metrics import Metrics
 
 
@@ -26,22 +27,69 @@ class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.processed, 50)
         self.assertEqual(pipeline.dropped, 0)
 
-    async def test_handler_failure_does_not_stop_later_events(self) -> None:
+    async def test_recoverable_handler_failure_does_not_stop_later_events(self) -> None:
         seen: list[bytes | str] = []
 
         def handler(raw: bytes | str) -> None:
             seen.append(raw)
             if raw == "bad":
-                raise RuntimeError("boom")
+                raise RecoverableEventError("malformed frame")
 
-        pipeline = EventPipeline(handler, max_queue=4)
+        metrics = Metrics()
+        pipeline = EventPipeline(handler, metrics=metrics, max_queue=4)
         pipeline.start()
         await pipeline.submit("first")
         await pipeline.submit("bad")
         await pipeline.submit("last")
         await pipeline.aclose()
         self.assertEqual(seen, ["first", "bad", "last"])
-        self.assertEqual(pipeline.processed, 3)
+        self.assertEqual(pipeline.processed, 2)
+        self.assertEqual(pipeline.failed, 1)
+        self.assertEqual(pipeline.recoverable_failed, 1)
+        self.assertIsNone(pipeline.critical_error)
+        snap = metrics.snapshot()
+        self.assertEqual(snap["counters"]["events_processed"], 2)
+        self.assertEqual(snap["counters"]["events_failed"], 1)
+        self.assertEqual(snap["counters"]["events_failed_recoverable"], 1)
+        self.assertNotIn("events_failed_critical", snap["counters"])
+
+    async def test_critical_handler_failure_stops_consumer(self) -> None:
+        seen: list[bytes | str] = []
+        critical: list[BaseException] = []
+
+        def handler(raw: bytes | str) -> None:
+            seen.append(raw)
+            if raw == "bad":
+                raise RuntimeError("strategy boom")
+
+        metrics = Metrics()
+        pipeline = EventPipeline(
+            handler,
+            metrics=metrics,
+            max_queue=4,
+            on_critical_error=critical.append,
+        )
+        pipeline.start()
+        await pipeline.submit("first")
+        await pipeline.submit("bad")
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if pipeline.critical_error is not None:
+                break
+        self.assertFalse(await pipeline.submit("last"))
+        await pipeline.aclose()
+        self.assertEqual(seen, ["first", "bad"])
+        self.assertEqual(pipeline.processed, 1)
+        self.assertEqual(pipeline.failed, 1)
+        self.assertIsInstance(pipeline.critical_error, RuntimeError)
+        self.assertEqual(len(critical), 1)
+        self.assertFalse(pipeline.accepting)
+        self.assertFalse(await pipeline.submit("after"))
+        snap = metrics.snapshot()
+        self.assertEqual(snap["counters"]["events_processed"], 1)
+        self.assertEqual(snap["counters"]["events_failed"], 1)
+        self.assertEqual(snap["counters"]["events_failed_critical"], 1)
+        self.assertGreaterEqual(snap["counters"].get("events_rejected", 0), 1)
 
     async def test_saturation_is_explicit_not_silent(self) -> None:
         release = asyncio.Event()
@@ -63,8 +111,13 @@ class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
         await started.wait()
         self.assertTrue(await pipeline.submit("queued"))
         self.assertFalse(await pipeline.submit("overflow"))
+        self.assertTrue(pipeline.overflowed)
+        self.assertFalse(pipeline.accepting)
         self.assertEqual(pipeline.dropped, 1)
-        self.assertEqual(metrics.snapshot()["counters"]["events_dropped"], 1)
+        self.assertFalse(await pipeline.submit("after-overflow"))
+        snap = metrics.snapshot()
+        self.assertEqual(snap["counters"]["events_dropped"], 1)
+        self.assertGreaterEqual(snap["counters"].get("events_rejected", 0), 1)
         release.set()
         await pipeline.aclose()
         self.assertEqual(pipeline.processed, 2)
@@ -101,6 +154,36 @@ class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
             await pipeline.submit(f"async-{index}")
         await pipeline.aclose()
         self.assertEqual(seen, [f"async-{index}" for index in range(10)])
+
+
+class FeedHealthTests(unittest.TestCase):
+    """Explicit fail-closed feed state transitions."""
+
+    def test_requires_explicit_two_step_recovery(self) -> None:
+        health = FeedHealth()
+        self.assertTrue(health.healthy)
+        self.assertTrue(health.mark_unhealthy("event_queue_overflow"))
+        self.assertFalse(health.healthy)
+        self.assertEqual(health.state, FeedHealth.UNHEALTHY)
+        self.assertEqual(health.reason, "event_queue_overflow")
+        self.assertEqual(health.incidents, 1)
+        # Completion cannot skip the recovering state.
+        self.assertFalse(health.complete_recovery())
+        self.assertFalse(health.healthy)
+        self.assertTrue(health.begin_recovery("reconnect"))
+        self.assertTrue(health.recovering)
+        self.assertFalse(health.healthy)
+        self.assertTrue(health.complete_recovery())
+        self.assertTrue(health.healthy)
+        self.assertIsNone(health.reason)
+        self.assertEqual(health.recoveries, 1)
+
+    def test_repeated_unhealthy_reason_updates_without_double_count(self) -> None:
+        health = FeedHealth()
+        self.assertTrue(health.mark_unhealthy("first"))
+        self.assertFalse(health.mark_unhealthy("second"))
+        self.assertEqual(health.reason, "second")
+        self.assertEqual(health.incidents, 1)
 
 
 class MetricsTests(unittest.TestCase):

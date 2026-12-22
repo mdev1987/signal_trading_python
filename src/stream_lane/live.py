@@ -229,6 +229,9 @@ class LiveExecutionMixin:
         not_ready = 0
         for _ in range(8):
             attempts += 1
+            if not self.feed_health.healthy:
+                rejection = "feed_unhealthy"
+                break
             if self.live_blocked_reason:
                 rejection = "live_blocked"
                 break
@@ -293,6 +296,9 @@ class LiveExecutionMixin:
                     rejection = "live_insufficient_balance"
                 if rejection is None:
                     if self.pending.get(pending.mint) is not pending:
+                        break
+                    if not self.feed_health.healthy:
+                        rejection = "feed_unhealthy"
                         break
                     # Mark the entry in flight before the first await that
                     # signs or broadcasts. The 250 ms tick loop must not expire

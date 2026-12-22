@@ -69,5 +69,56 @@ class PipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("handler_processing_ms", snapshot["timings"])
 
 
+    async def test_run_rebuilds_pipeline_and_recovers_after_overflow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False, notify=False),
+                {},
+            )
+            lane.log_banner = lambda: None  # type: ignore[method-assign]
+            seen: list[int] = []
+
+            def record(raw: bytes | str) -> None:
+                seen.append(json.loads(raw)["seq"])
+
+            lane.handle_raw = record  # type: ignore[method-assign]
+            real_submit = lane._submit_event
+            triggered = {"done": False}
+            old_pipeline = {"pipeline": None}
+
+            async def simulate_first_overflow(raw: bytes | str) -> bool:
+                if not triggered["done"]:
+                    triggered["done"] = True
+                    pipeline = lane.event_pipeline
+                    old_pipeline["pipeline"] = pipeline
+                    assert pipeline is not None
+                    pipeline.overflowed = True
+                    lane._mark_feed_unhealthy("event_queue_overflow")
+                    return False
+                return await real_submit(raw)
+
+            lane._submit_event = simulate_first_overflow  # type: ignore[method-assign]
+            connects = {"count": 0}
+
+            def fake_connect(*_args: object, **_kwargs: object) -> _FakeWebSocket:
+                connects["count"] += 1
+                if connects["count"] == 1:
+                    return _FakeWebSocket([json.dumps({"seq": 0})], lambda: None)
+                return _FakeWebSocket(
+                    [json.dumps({"seq": 1})], lane._stop.set
+                )
+
+            with mock.patch.object(engine_module.websockets, "connect", fake_connect):
+                await asyncio.wait_for(lane.run(), timeout=2.0)
+
+            self.assertEqual(connects["count"], 2)
+            self.assertEqual(seen, [1])
+            self.assertTrue(lane.feed_health.healthy)
+            self.assertEqual(lane.feed_health.incidents, 1)
+            self.assertEqual(lane.feed_health.recoveries, 1)
+            self.assertTrue(old_pipeline["pipeline"].closed)
+            self.assertIsNone(lane.event_pipeline)
+
+
 if __name__ == "__main__":
     unittest.main()

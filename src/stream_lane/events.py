@@ -2,9 +2,11 @@
 
 A single consumer task processes frames in arrival order. The receiver never
 awaits strategy or external API work directly: it only enqueues bounded frames
-and is back-pressured if the processor falls behind. Saturation is explicit:
-after a bounded wait the frame is counted/logged as dropped rather than lost
-silently.
+and is back-pressured if the processor falls behind. Saturation is explicit and
+fail-closed: overflow marks the pipeline unusable and returns ``False`` so the
+lane can block entries and rebuild from a clean connection. Unexpected handler
+errors are critical and stop the consumer; only errors explicitly classified
+as :class:`RecoverableEventError` are allowed to skip a frame and continue.
 """
 
 from __future__ import annotations
@@ -17,8 +19,12 @@ from .constants import LOGGER
 from .metrics import Metrics
 
 
+class RecoverableEventError(Exception):
+    """An explicitly recoverable per-frame error; processing may continue."""
+
+
 class EventPipeline:
-    """Bounded FIFO queue feeding one synchronous event handler."""
+    """Bounded FIFO queue feeding one event handler in strict order."""
 
     def __init__(
         self,
@@ -27,19 +33,26 @@ class EventPipeline:
         metrics: Metrics | None = None,
         max_queue: int = 4096,
         submit_timeout_s: float = 5.0,
+        on_critical_error: Callable[[BaseException], Any] | None = None,
     ) -> None:
         """Create the pipeline; call :meth:`start` before submitting events."""
         self._handler = handler
         self.metrics = metrics or Metrics()
         self.max_queue = max(1, int(max_queue))
         self._submit_timeout_s = max(0.05, float(submit_timeout_s))
+        self._on_critical_error = on_critical_error
         self._queue: asyncio.Queue[tuple[bytes | str, float] | None] = (
             asyncio.Queue(maxsize=self.max_queue)
         )
         self._task: asyncio.Task[None] | None = None
         self._closed = False
+        self.overflowed = False
+        self.critical_error: BaseException | None = None
         self.processed = 0
+        self.failed = 0
+        self.recoverable_failed = 0
         self.dropped = 0
+        self.discarded = 0
         self.max_depth = 0
 
     @property
@@ -52,14 +65,24 @@ class EventPipeline:
         """Whether the pipeline has stopped accepting new frames."""
         return self._closed
 
+    @property
+    def accepting(self) -> bool:
+        """True only when the pipeline can accept and process new frames."""
+        return (
+            not self._closed
+            and not self.overflowed
+            and self.critical_error is None
+        )
+
     def start(self) -> None:
         """Start the single ordered consumer task if not already running."""
         if self._task is None:
             self._task = asyncio.create_task(self._consume())
 
     async def submit(self, raw: bytes | str) -> bool:
-        """Enqueue one frame, waiting bounded time; return False on saturation."""
-        if self._closed:
+        """Enqueue one frame, waiting bounded time; return False on failure."""
+        if not self.accepting:
+            self.metrics.increment("events_rejected")
             return False
         received = time.perf_counter()
         self.metrics.increment("events_received")
@@ -69,6 +92,9 @@ class EventPipeline:
                 timeout=self._submit_timeout_s,
             )
         except asyncio.TimeoutError:
+            # Fail closed: the dropped frame makes market data incomplete. The
+            # lane checks this result and blocks entries until recovery.
+            self.overflowed = True
             self.dropped += 1
             self.metrics.increment("events_dropped")
             LOGGER.error(
@@ -86,8 +112,23 @@ class EventPipeline:
         self.metrics.gauge("event_queue_depth", depth)
         return True
 
+    def _discard_pending(self) -> int:
+        """Mark queued frames done and count them as discarded during failure."""
+        count = 0
+        while True:
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            self._queue.task_done()
+            count += 1
+        if count:
+            self.discarded += count
+            self.metrics.increment("events_discarded", count)
+        return count
+
     async def _consume(self) -> None:
-        """Process queued frames sequentially until the stop sentinel arrives."""
+        """Process queued frames sequentially until stop or a critical error."""
         while True:
             item = await self._queue.get()
             if item is None:
@@ -98,20 +139,44 @@ class EventPipeline:
             self.metrics.observe("queue_lag_ms", (now - received) * 1000.0)
             self.metrics.gauge("event_queue_depth", self._queue.qsize())
             started = time.perf_counter()
+            critical = False
             try:
                 result = self._handler(raw)
                 if asyncio.iscoroutine(result):
                     await result
-            except Exception:  # noqa: BLE001 - one bad frame must not kill feed
-                LOGGER.exception("event handler failed")
+            except RecoverableEventError as exc:
+                self.failed += 1
+                self.recoverable_failed += 1
+                self.metrics.increment("events_failed")
+                self.metrics.increment("events_failed_recoverable")
+                LOGGER.warning("recoverable event handler error: %s", exc)
+            except Exception as exc:  # noqa: BLE001 - fail closed on strategy errors
+                self.failed += 1
+                self.critical_error = exc
+                self._closed = True
+                critical = True
+                self.metrics.increment("events_failed")
+                self.metrics.increment("events_failed_critical")
+                LOGGER.exception("critical event handler failure; stopping feed")
+                # Drop queued frames: continuing with incomplete data would be
+                # unsafe. The lane marks feed unhealthy and rebuilds on reconnect.
+                self._discard_pending()
+                if self._on_critical_error is not None:
+                    try:
+                        self._on_critical_error(exc)
+                    except Exception:  # noqa: BLE001 - callback must not hide error
+                        LOGGER.exception("critical error callback failed")
+            else:
+                self.processed += 1
+                self.metrics.increment("events_processed")
             finally:
                 self.metrics.observe(
                     "handler_processing_ms",
                     (time.perf_counter() - started) * 1000.0,
                 )
-                self.processed += 1
-                self.metrics.increment("events_processed")
                 self._queue.task_done()
+            if critical:
+                return
 
     async def drain(self, timeout: float = 10.0) -> bool:
         """Wait until all queued frames are processed or timeout expires."""
@@ -124,24 +189,43 @@ class EventPipeline:
             LOGGER.error("event pipeline drain timed out with %d queued", self.queue_depth)
             return False
 
+    async def abort(self) -> None:
+        """Stop immediately, cancel the consumer and discard queued frames."""
+        self._closed = True
+        task = self._task
+        self._task = None
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001 - abort must finish
+                LOGGER.exception("event pipeline consumer failed during abort")
+        self._discard_pending()
+
     async def aclose(self, drain_timeout: float = 10.0) -> None:
         """Stop accepting frames, drain what was accepted and join the task."""
         self._closed = True
-        if self._task is None:
+        task = self._task
+        if task is None:
+            self._discard_pending()
             return
         drained = await self.drain(drain_timeout)
         if not drained:
             # Never block shutdown on a full queue: cancel the stuck consumer.
-            self._task.cancel()
-        else:
+            task.cancel()
+        elif not task.done():
             try:
                 self._queue.put_nowait(None)
             except asyncio.QueueFull:
-                self._task.cancel()
+                task.cancel()
         try:
-            await self._task
+            await task
         except asyncio.CancelledError:
             pass
         except Exception:  # noqa: BLE001 - shutdown must finish
             LOGGER.exception("event pipeline consumer failed during shutdown")
         self._task = None
+        self._discard_pending()

@@ -32,6 +32,7 @@ from .persistence import PersistenceMixin
 from .notifications import NotificationMixin
 from .quote_handling import QuoteHandlingMixin
 from .events import EventPipeline
+from .feed_health import FeedHealth
 from .live import LiveExecutionMixin
 from .metrics import Metrics
 
@@ -140,7 +141,104 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self._last_migrate_mono = 0.0
         self._last_status_mono = time.monotonic()
         self.metrics = Metrics()
+        self.feed_health = FeedHealth()
         self.event_pipeline: EventPipeline | None = None
+    def _create_event_pipeline(self, *, max_queue: int = 4096) -> EventPipeline:
+        """Build the ordered frame pipeline wired to the lane's health callback."""
+        return EventPipeline(
+            self.handle_raw,
+            metrics=self.metrics,
+            max_queue=max_queue,
+            on_critical_error=self._on_event_handler_critical,
+        )
+    def _on_event_handler_critical(self, exc: BaseException) -> None:
+        """Fail closed when the ordered event consumer hits a critical error."""
+        self.metrics.increment("event_handler_critical_errors")
+        self._mark_feed_unhealthy("event_handler_error")
+        LOGGER.error(
+            "critical event handler failure blocked entries: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+    def _clear_pending_for_feed_incident(self) -> int:
+        """Drop non-in-flight pending candidates after a data-integrity incident.
+
+        Open positions remain managed (future marks and the stale write-off
+        reconcile them); in-flight live orders are kept because their
+        transaction may already be signed/broadcast.
+        """
+        cleared = 0
+        for mint, pending in list(self.pending.items()):
+            if pending.in_flight:
+                continue
+            if self.pending.pop(mint, None) is pending:
+                cleared += 1
+                self._direct_snapshots.pop(mint, None)
+                self._direct_locked_snapshots.pop(mint, None)
+        if cleared:
+            self.metrics.increment("pending_cleared_feed_unhealthy", cleared)
+        return cleared
+    def _mark_feed_unhealthy(self, reason: str) -> None:
+        """Block new entries and reconcile pending state on a feed incident."""
+        changed = self.feed_health.mark_unhealthy(reason)
+        cleared = self._clear_pending_for_feed_incident()
+        self.metrics.gauge("feed_healthy", 0.0)
+        if changed:
+            self.metrics.increment("feed_incidents")
+            LOGGER.error(
+                "feed unhealthy (%s); entries blocked; cleared %d pending candidates",
+                reason,
+                cleared,
+            )
+        elif cleared:
+            LOGGER.warning(
+                "feed still unhealthy (%s); cleared %d pending candidates",
+                reason,
+                cleared,
+            )
+    def recover_feed(self, reason: str = "manual") -> None:
+        """Explicitly restore healthy feed state after integrity is verified."""
+        if self.feed_health.healthy:
+            return
+        self.feed_health.begin_recovery(reason)
+        self._complete_feed_recovery(reason)
+    def _complete_feed_recovery(self, reason: str) -> None:
+        """Allow entries again once a fresh ordered feed is connected."""
+        if self.feed_health.complete_recovery():
+            self.metrics.increment("feed_recoveries")
+            self.metrics.gauge("feed_healthy", 1.0)
+            LOGGER.info("feed healthy (%s); entries enabled", reason)
+    async def _prepare_feed_recovery(self) -> None:
+        """Rebuild the ordered pipeline before reconnecting an unhealthy feed."""
+        if self.feed_health.healthy:
+            return
+        self.feed_health.begin_recovery("reconnect")
+        self.metrics.gauge("feed_healthy", 0.0)
+        pipeline = self.event_pipeline
+        if pipeline is None or not pipeline.accepting:
+            if pipeline is not None:
+                await pipeline.abort()
+            self.event_pipeline = self._create_event_pipeline()
+            self.event_pipeline.start()
+    async def _submit_event(self, raw: bytes | str) -> bool:
+        """Submit one frame and fail closed when the pipeline rejects it."""
+        pipeline = self.event_pipeline
+        if pipeline is None:
+            self._mark_feed_unhealthy("event_pipeline_unavailable")
+            return False
+        accepted = await pipeline.submit(raw)
+        if accepted:
+            return True
+        if pipeline.overflowed:
+            reason = "event_queue_overflow"
+        elif pipeline.critical_error is not None:
+            reason = "event_handler_error"
+        elif pipeline.closed:
+            reason = "event_pipeline_closed"
+        else:
+            reason = "event_submit_rejected"
+        self._mark_feed_unhealthy(reason)
+        return False
     def handle_raw(self, raw: bytes | str) -> None:
         """Parse one raw feed frame and dispatch migration or trade events."""
         try:
@@ -183,6 +281,9 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             return
         if self.live_blocked_reason:
             self.skips["live_blocked"] += 1
+            return
+        if not self.feed_health.healthy:
+            self.skips["feed_unhealthy"] += 1
             return
 
         # The study only priced WSOL-quoted migrations; a non-WSOL
@@ -249,6 +350,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                     self._observe_mark(position, ts, px)
 
         if event.get("action") != "buy":
+            return
+        if not self.feed_health.healthy:
             return
         notional = canonical_notional_sol(event)
         if notional is None:
@@ -500,7 +603,10 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             if row.get("ok"):
                 rejection = self._entry_quote_rejection(row, entry_px)
                 if rejection is None:
-                    if self.pending.get(pending.mint) is pending:
+                    if (
+                        self.pending.get(pending.mint) is pending
+                        and self.feed_health.healthy
+                    ):
                         self._open(
                             pending,
                             entry_ts,
@@ -913,6 +1019,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             "paused": self.paused,
             "mode": self.config.mode,
             "live_blocked_reason": self.live_blocked_reason,
+            "feed_health": self.feed_health.state,
+            "feed_block_reason": self.feed_health.reason,
             "starting_sol": (
                 self._live_starting_balance
                 if self.config.mode == "live"
@@ -1028,6 +1136,14 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             self.migrations_seen,
             last_mig,
         )
+        if not self.feed_health.healthy:
+            LOGGER.warning(
+                "          feed    %s (%s) | entries blocked | incidents %d | recoveries %d",
+                self.feed_health.state,
+                self.feed_health.reason,
+                self.feed_health.incidents,
+                self.feed_health.recoveries,
+            )
         LOGGER.info(
             "          entries %d | open %d | pending %d | closed %d | "
             "pnl %+.4f SOL | win %s | PF %s | bal %.4f",
@@ -1174,11 +1290,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             self.release_instance_lock()
             raise
         self.log_banner()
-        self.event_pipeline = EventPipeline(
-            self.handle_raw,
-            metrics=self.metrics,
-            max_queue=4096,
-        )
+        self.event_pipeline = self._create_event_pipeline()
         self.event_pipeline.start()
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
@@ -1191,6 +1303,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                     self._stop_reason = "max_seconds"
                     break
                 try:
+                    if not self.feed_health.healthy:
+                        await self._prepare_feed_recovery()
                     async with websockets.connect(
                         self.config.url,
                         ping_interval=20,
@@ -1202,12 +1316,11 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                             self.config.url,
                         )
                         backoff = 1.0
+                        if self.feed_health.recovering:
+                            self._complete_feed_recovery("reconnect")
                         async for raw in websocket:
-                            pipeline = self.event_pipeline
-                            if pipeline is not None:
-                                await pipeline.submit(raw)
-                            else:
-                                self.handle_raw(raw)
+                            if not await self._submit_event(raw):
+                                break
                             if self._stop.is_set():
                                 break
                             if self.config.max_seconds and (
@@ -1239,7 +1352,10 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             await asyncio.gather(self._tick_task, return_exceptions=True)
             self._tick_task = None
         if self.event_pipeline is not None:
-            await self.event_pipeline.aclose()
+            if self.feed_health.healthy:
+                await self.event_pipeline.aclose()
+            else:
+                await self.event_pipeline.abort()
             self.event_pipeline = None
         if (
             self.config.mode == "live"
