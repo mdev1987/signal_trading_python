@@ -34,6 +34,7 @@ src/
     filters.py              # RugCheck/Helius/CabalSpy PIT snapshots
     quote_handling.py       # Jupiter quote handling and direct shadows
     persistence.py          # state, trades, summary, resume recovery
+    replay.py               # deterministic archive replay equivalence harness
     notifications.py        # Telegram lifecycle notifications
     live.py                 # live execution, reconciliation, close/reclaim
     shared.py               # shared re-exports for compatibility
@@ -161,6 +162,31 @@ PYTHONPATH=src .venv/bin/python benchmarks/profile_lane.py
 
 Recorded baseline vs optimized synthetic metrics live in
 `benchmarks/baseline_metrics.json` and `benchmarks/optimized_metrics.json`.
+
+## Replay equivalence validation
+
+`stream_lane/replay.py` replays recorded PumpAPI `migrate`/`buy`/`sell` events
+through both the real paper lane (external quotes, filters, notifications and
+WebSocket disabled) and an independent reference reducer of the frozen
+v8-printcap10 signal contract. It compares skip counters, trade fields, entry
+and exit timestamps/prices, PnL, open positions, pending candidates and the
+paper balance. The harness is validation tooling only and never changes the
+strategy, fingerprint or live path.
+
+Replay a local fixture or recorded JSONL archive (`.jsonl.zst` archives need
+the optional `zstandard` package):
+
+```bash
+PYTHONPATH=src .venv/bin/python -m stream_lane.replay \
+  tests/fixtures/replay_equivalence_events.jsonl
+PYTHONPATH=src .venv/bin/python -m stream_lane.replay \
+  /path/to/PumpAPI_Replay_Zst/2026-11-22/10.jsonl.zst --json
+```
+
+The command exits non-zero on any divergence. Regression tests in
+`tests/test_replay_validation.py` also pin fixture trades/PnL, deterministic
+repeat runs, restart equivalence from a persisted open-position checkpoint,
+and deterministic offline Jupiter quote replay.
 
 ## Run the paper lane (matches VPS)
 
