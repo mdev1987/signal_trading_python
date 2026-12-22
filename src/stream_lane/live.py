@@ -296,6 +296,7 @@ class LiveExecutionMixin:
                     rejection = "live_insufficient_balance"
                 if rejection is None:
                     if self.pending.get(pending.mint) is not pending:
+                        self.skips["entry_quote_cancelled"] += 1
                         break
                     if not self.feed_health.healthy:
                         rejection = "feed_unhealthy"
@@ -589,6 +590,17 @@ class LiveExecutionMixin:
         """Execute a prepared order with intent journaling, reconciliation and accounting."""
         if self.live is None:
             return None
+        # Entries are feed-gated twice: before signing (here) and again inside
+        # the pre-broadcast journal hook. Exits are never gated: a feed incident
+        # must not prevent selling an open live position.
+        if action == "entry" and not self.feed_health.healthy:
+            self.skips["live_entry_feed_unhealthy"] += 1
+            LOGGER.warning(
+                "live entry blocked for %s: feed unhealthy (%s)",
+                mint,
+                self.feed_health.reason,
+            )
+            return None
         intent_id = self._intent_id(prepared)
         # The signature is per execution. Concurrent entry/exit orders must
         # never share it, or a timeout could reconcile the other order.
@@ -600,6 +612,17 @@ class LiveExecutionMixin:
         ) -> None:
             """Persist the broadcast signature before HTTP submission."""
             nonlocal broadcast_started
+            if action == "entry" and not self.feed_health.healthy:
+                self.skips["live_entry_feed_unhealthy"] += 1
+                LOGGER.warning(
+                    "live entry broadcast blocked for %s: feed unhealthy (%s)",
+                    mint,
+                    self.feed_health.reason,
+                )
+                raise LiveExecutionError(
+                    "feed_unhealthy",
+                    "feed became unhealthy before broadcast",
+                )
             broadcast["signature"] = signature
             try:
                 await self._journal_broadcast(order, signed, signature)

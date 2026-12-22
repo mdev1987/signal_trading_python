@@ -176,6 +176,48 @@ class EventPipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         await pipeline.abort()
 
+    async def test_unexpected_consumer_stop_notifies_callback_immediately(self) -> None:
+        stopped: list[tuple[str, EventPipeline]] = []
+        pipeline = EventPipeline(
+            lambda _raw: None,
+            on_consumer_stopped=lambda reason, p: stopped.append((reason, p)),
+        )
+        pipeline.start()
+        task = pipeline._task
+        assert task is not None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if stopped:
+                break
+        self.assertEqual(stopped, [("event_consumer_dead", pipeline)])
+        self.assertTrue(pipeline.closed)
+        self.assertIsNone(pipeline._task)
+        self.assertFalse(pipeline.consumer_alive)
+        self.assertGreaterEqual(
+            pipeline.metrics.snapshot()["counters"].get(
+                "event_consumer_terminated", 0
+            ),
+            1,
+        )
+        await pipeline.abort()
+
+    async def test_intentional_stop_does_not_report_consumer_incident(self) -> None:
+        stopped: list[str] = []
+        for action in ("abort", "aclose"):
+            pipeline = EventPipeline(
+                lambda _raw: None,
+                on_consumer_stopped=lambda reason, _p: stopped.append(reason),
+            )
+            pipeline.start()
+            if action == "abort":
+                await pipeline.abort()
+            else:
+                await pipeline.aclose()
+            await asyncio.sleep(0)
+        self.assertEqual(stopped, [])
+
     async def test_handler_receives_frame_reception_time(self) -> None:
         received: list[tuple[bytes | str, int]] = []
 

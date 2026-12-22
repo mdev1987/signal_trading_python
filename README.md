@@ -66,8 +66,9 @@ WebSocket frames enter a bounded FIFO `EventPipeline`; one consumer processes
 frames in arrival order. The receiver records both a local monotonic receipt
 time (for latency metrics) and wall-clock reception time (for stale-event
 checks). Strategy event-time rules are unchanged, but migrations and first
-prints older than the configured entry window at receipt are rejected after a
-reconnect so buffered/replayed events cannot initiate stale entries.
+prints older than the configured entry window at receipt or at processing time
+are rejected, so buffered/replayed frames and frames delayed behind a backlog
+cannot initiate entries after the window has elapsed.
 
 The pipeline fails closed:
 
@@ -78,7 +79,12 @@ The pipeline fails closed:
   discarded, and feed health becomes `unhealthy`. Only explicit
   `RecoverableEventError` instances are skipped while processing continues.
 - Pipeline readiness includes consumer-task liveness; a dead/cancelled consumer
-  cannot report `accepting=True`.
+  cannot report `accepting=True`. A consumer done callback notifies the lane
+  immediately without waiting for another WebSocket frame: feed health becomes
+  `unhealthy`, non-in-flight pending candidates are cleared, pending quote tasks
+  cannot open positions, and live entries recheck health before signing and
+  again before broadcast. Intentional cancellation during shutdown or reconnect
+  is not classified as a new incident.
 - Malformed JSON or non-object frames are critical (`malformed_frame`) and are
   counted in failure metrics; unknown valid event actions are ignored and
   counted separately.

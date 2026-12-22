@@ -39,6 +39,9 @@ class EventPipeline:
         max_queue: int = 4096,
         submit_timeout_s: float = 5.0,
         on_critical_error: Callable[[BaseException], Any] | None = None,
+        on_consumer_stopped: (
+            Callable[[str, "EventPipeline"], Any] | None
+        ) = None,
     ) -> None:
         """Create the pipeline; call :meth:`start` before submitting events."""
         self._handler = handler
@@ -46,6 +49,8 @@ class EventPipeline:
         self.max_queue = max(1, int(max_queue))
         self._submit_timeout_s = max(0.05, float(submit_timeout_s))
         self._on_critical_error = on_critical_error
+        self._on_consumer_stopped = on_consumer_stopped
+        self._intentional_stop = False
         self._handler_accepts_received = False
         try:
             parameters = inspect.signature(handler).parameters
@@ -100,8 +105,47 @@ class EventPipeline:
 
     def start(self) -> None:
         """Start the single ordered consumer task if not already running."""
-        if self._task is None:
+        if self._task is None and not self._closed:
+            self._intentional_stop = False
             self._task = asyncio.create_task(self._consume())
+            self._task.add_done_callback(self._consumer_done)
+
+    def _consumer_done(self, task: asyncio.Task[None]) -> None:
+        """Notify the lane immediately if the consumer stops unexpectedly.
+
+        A normal ``abort``/``aclose`` is intentional and must not be reported
+        as a new incident. A critical handler error is already reported by the
+        critical-error callback. Anything else means ordered frame processing
+        stopped while the feed may still look connected: fail closed now
+        instead of waiting for the next frame to discover it.
+        """
+        if self._intentional_stop:
+            return
+        if self.critical_error is not None:
+            return
+        reason = "event_consumer_dead"
+        exc: BaseException | None = None
+        if not task.cancelled():
+            try:
+                exc = task.exception()
+            except asyncio.CancelledError:
+                exc = None
+        if self._task is task:
+            self._task = None
+        self._closed = True
+        self._discard_pending()
+        self.metrics.increment("event_consumer_terminated")
+        if exc is not None:
+            LOGGER.error(
+                "event consumer terminated unexpectedly: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+        if self._on_consumer_stopped is not None:
+            try:
+                self._on_consumer_stopped(reason, self)
+            except Exception:  # noqa: BLE001 - callback must not hide error
+                LOGGER.exception("event consumer stop callback failed")
 
     async def submit(self, raw: bytes | str) -> bool:
         """Enqueue one frame, waiting bounded time; return False on failure."""
@@ -219,6 +263,7 @@ class EventPipeline:
 
     async def abort(self) -> None:
         """Stop immediately, cancel the consumer and discard queued frames."""
+        self._intentional_stop = True
         self._closed = True
         task = self._task
         self._task = None
@@ -235,6 +280,7 @@ class EventPipeline:
 
     async def aclose(self, drain_timeout: float = 10.0) -> None:
         """Stop accepting frames, drain what was accepted and join the task."""
+        self._intentional_stop = True
         self._closed = True
         task = self._task
         if task is None:
