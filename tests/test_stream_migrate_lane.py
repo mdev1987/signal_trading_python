@@ -1,0 +1,4326 @@
+"""Tests for the paper stream migrate lane.
+
+These pin the contract, not a result: the entry waits for a BUY print, the
+liquidity gate rejects thin migrations, the exit is a 60 s mark with a -100 %
+write-off when stale, and the PnL uses the same formula as the exit study.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from stream_migrate_lane import (  # noqa: E402
+    CANARY_V8,
+    DEFAULT_URL,
+    LIVE_STRATEGY_KEYS,
+    STRATEGY_KEYS,
+    WSOL_MINT,
+    FilterRecorder,
+    LaneConfig,
+    PendingEntry,
+    Position,
+    StreamMigrateLane,
+    apply_preset,
+    build_parser,
+    canonical_notional_sol,
+    format_close_message,
+    format_open_message,
+    is_liquidity_candidate,
+    lane_config_from_args,
+    load_env,
+    main,
+    parse_allowed_pools,
+    pick_exit_price,
+    quote_return,
+    trade_return,
+)
+from paper_bot.execution import (  # noqa: E402
+    ATA_RENT_SOL,
+    DEFAULT_BASE_URL,
+    NETWORK_FEE_SOL,
+    CloseResult,
+    LiveExecutionError,
+    LiveFill,
+    PreparedOrder,
+)
+from paper_bot.models import FillQuote  # noqa: E402
+from paper_bot.quotes import QuoteError  # noqa: E402
+
+
+def migrate(**overrides):
+    event = {
+        "action": "migrate",
+        "mint": "MINT",
+        "timestamp": 1_000_000,
+        "quoteInPool": 40.0,
+        "quoteMint": WSOL_MINT,
+        "pool": "pump-amm",
+        "priceSol": 1e-6,
+        "marketCapSol": 200.0,
+    }
+    event.update(overrides)
+    return event
+
+
+def buy(ts, px, *, notional=0.05, mint="MINT", pool_id=None):
+    event = {
+        "action": "buy",
+        "mint": mint,
+        "timestamp": ts,
+        "priceSol": px,
+        "quoteAmount": notional,
+        "quoteMint": WSOL_MINT,
+    }
+    if pool_id is not None:
+        event["poolId"] = pool_id
+    return event
+
+
+class PrimitiveTests(unittest.TestCase):
+    def test_trade_return_matches_the_study_formula(self) -> None:
+        ret, pnl = trade_return(1.0, 1.5, fee=0.0125, notional_sol=0.1)
+        self.assertAlmostEqual(ret, 0.5)
+        self.assertAlmostEqual(pnl, 0.1 * (1.5 * 0.9875 / 1.0125 - 1.0))
+
+    def test_write_off_loses_the_whole_notional(self) -> None:
+        ret, pnl = trade_return(1.0, None, fee=0.0125, notional_sol=0.1)
+        self.assertEqual(ret, -1.0)
+        self.assertAlmostEqual(pnl, -0.1)
+
+    def test_return_is_capped_at_999_pct(self) -> None:
+        ret, _ = trade_return(1.0, 1_000_000.0, fee=0.0, notional_sol=0.1)
+        self.assertAlmostEqual(ret, 9.99)
+
+    def test_canonical_notional_handles_sol_usdc_and_fallback(self) -> None:
+        self.assertAlmostEqual(
+            canonical_notional_sol(
+                {"quoteAmount": 0.5, "quoteMint": WSOL_MINT}
+            ),
+            0.5,
+        )
+        self.assertAlmostEqual(
+            canonical_notional_sol(
+                {
+                    "quoteAmount": 100.0,
+                    "quoteMint": "USDC",
+                    "quotePriceSol": 0.01,
+                }
+            ),
+            1.0,
+        )
+        self.assertAlmostEqual(
+            canonical_notional_sol(
+                {"tokenAmount": 1_000.0, "priceSol": 0.001}
+            ),
+            1.0,
+        )
+
+    def test_liquidity_gate_requires_threshold_and_pool(self) -> None:
+        self.assertTrue(
+            is_liquidity_candidate(40.0, "pump-amm", min_liquidity_sol=30.0)
+        )
+        self.assertFalse(
+            is_liquidity_candidate(20.0, "pump-amm", min_liquidity_sol=30.0)
+        )
+        self.assertFalse(
+            is_liquidity_candidate(40.0, "raydium", min_liquidity_sol=30.0)
+        )
+        self.assertFalse(
+            is_liquidity_candidate(None, "pump-amm", min_liquidity_sol=30.0)
+        )
+        self.assertFalse(
+            is_liquidity_candidate(
+                40.0,
+                "pump-amm",
+                min_liquidity_sol=30.0,
+                quote_mint="USDC",
+            )
+        )
+        self.assertTrue(
+            is_liquidity_candidate(
+                40.0,
+                "pump-amm",
+                min_liquidity_sol=30.0,
+                quote_mint=WSOL_MINT,
+            )
+        )
+
+    def test_pick_exit_price_honours_freshness(self) -> None:
+        prints = [(0, 1.0), (5_000, 2.0)]
+        self.assertEqual(
+            pick_exit_price(prints, 10_000, freshness_ms=6_000), 2.0
+        )
+        self.assertIsNone(
+            pick_exit_price(prints, 10_000, freshness_ms=4_000)
+        )
+
+
+class EnvFileTests(unittest.TestCase):
+    def test_quotes_and_export_are_syntax_not_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".env"
+            path.write_text(
+                'TEST_LANE_TOKEN="123:abc"\n'
+                "export TEST_LANE_CHAT='42'\n"
+                "TEST_LANE_PLAIN=value\n"
+                'TEST_LANE_UNBALANCED="abc\n',
+                encoding="utf-8",
+            )
+            env = load_env(path)
+        self.assertEqual(env["TEST_LANE_TOKEN"], "123:abc")
+        self.assertEqual(env["TEST_LANE_CHAT"], "42")
+        self.assertEqual(env["TEST_LANE_PLAIN"], "value")
+        # A malformed line is dropped by python-dotenv, not kept raw.
+        self.assertNotIn("TEST_LANE_UNBALANCED", env)
+
+
+class ConsoleLogTests(unittest.TestCase):
+    def test_status_block_reports_feed_and_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.messages_seen = 120
+            lane.migrations_seen = 7
+            lane._last_msg_mono = time.monotonic()
+            lane._last_migrate_mono = time.monotonic()
+            lane.skips["first_print_too_small"] = 2
+            with self.assertLogs("stream_migrate", level="INFO") as captured:
+                lane.log_status()
+        text = "\n".join(captured.output)
+        self.assertIn("status    up", text)
+        self.assertIn("migrations 7", text)
+        self.assertIn("skips  first_print_too_small 2", text)
+
+    def test_status_interval_defaults_to_five_minutes(self) -> None:
+        args = build_parser().parse_args([])
+        self.assertEqual(args.status_every_s, 300.0)
+
+
+class LaneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+        )
+        self.lane = StreamMigrateLane(self.config, {})
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def feed(self, event) -> None:
+        self.lane.handle_raw(json.dumps(event))
+
+    def test_migrate_then_buy_opens_and_60s_mark_closes(self) -> None:
+        self.feed(migrate())
+        self.assertIn("MINT", self.lane.pending)
+        self.feed(buy(1_000_100, 1e-6))
+        self.assertIn("MINT", self.lane.positions)
+
+        # Price doubles before the deadline.
+        self.feed(buy(1_030_000, 2e-6))
+        self.lane.close_due(1_060_100)
+
+        self.assertEqual(len(self.lane.trades), 1)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["exit_px"], 2e-6)
+        self.assertAlmostEqual(trade["return_pct"], 1.0)
+        self.assertAlmostEqual(
+            trade["pnl_sol"], 0.1 * (2.0 * 0.9875 / 1.0125 - 1.0)
+        )
+
+    def test_pool_locked_shadow_ignores_foreign_and_unknown_prints(self) -> None:
+        """Primary PnL is unchanged; the locked shadow marks the selected pool."""
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.feed(buy(1_040_000, 9e-6, pool_id="POOL-B"))
+        self.feed(
+            {
+                "action": "sell",
+                "mint": "MINT",
+                "timestamp": 1_045_000,
+                "priceSol": 8e-6,
+                "quoteAmount": 0.05,
+                "quoteMint": WSOL_MINT,
+            }
+        )
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["migration_pool_id"], "POOL-A")
+        self.assertTrue(trade["entry_pool_locked"])
+        self.assertEqual(trade["foreign_prints"], 1)
+        self.assertEqual(trade["unknown_pool_prints"], 1)
+        # Primary mark is still the unfiltered last print (9e-6? no, 8e-6).
+        self.assertEqual(trade["exit_px"], 8e-6)
+        # Locked shadow uses only POOL-A's 2e-6 print.
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertAlmostEqual(
+            trade["shadow_locked_return_pct"], 1.0
+        )
+        self.assertAlmostEqual(
+            trade["shadow_locked_pnl_sol"],
+            0.1 * (2.0 * 0.9875 / 1.0125 - 1.0),
+        )
+        self.assertEqual(trade["shadow_locked_marks_n"], 2)
+        self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
+
+    def test_locked_marks_survive_state_restore(self) -> None:
+        """A resumed open position keeps its selected-pool shadow mark."""
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.feed(buy(1_040_000, 9e-6, pool_id="POOL-B"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_last_ts, 1_030_000)
+        self.assertEqual(position.locked_last_px, 2e-6)
+        self.lane.persist_state()
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        self.assertIn("MINT", restored.positions)
+        restored_pos = restored.positions["MINT"]
+        self.assertEqual(restored_pos.locked_last_ts, 1_030_000)
+        self.assertEqual(restored_pos.locked_last_px, 2e-6)
+        self.assertEqual(restored_pos.foreign_prints, 1)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        restored.handle_raw(
+            json.dumps(
+                {
+                    "action": "sell",
+                    "mint": "MINT",
+                    "timestamp": 1_045_000,
+                    "priceSol": 8e-6,
+                    "quoteAmount": 0.05,
+                    "quoteMint": WSOL_MINT,
+                }
+            )
+        )
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 2)
+        self.assertAlmostEqual(
+            trade["shadow_locked_pnl_sol"],
+            0.1 * (2.0 * 0.9875 / 1.0125 - 1.0),
+        )
+
+    def test_pre_entry_event_cannot_alter_locked_marks(self) -> None:
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        # Delayed event timestamped before the accepted entry print.
+        self.feed(buy(1_000_050, 5e-7, pool_id="POOL-A"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_marks_n, 1)
+        self.assertEqual(position.locked_last_ts, 1_000_100)
+        self.assertEqual(position.locked_last_px, 1e-6)
+        self.assertEqual(position.locked_mark_min_ts, 1_000_100)
+        self.assertEqual(position.locked_mark_min_px, 1e-6)
+        self.assertEqual(position.locked_mark_max_px, 1e-6)
+        self.assertEqual(
+            list(self.lane.locked_prints["MINT"]), [(1_000_100, 1e-6)]
+        )
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 1)
+        self.assertEqual(trade["shadow_locked_min_px"], 1e-6)
+
+    def test_post_horizon_event_cannot_alter_locked_marks(self) -> None:
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        # Arrives before the close tick but its event time is past the 60 s
+        # holding horizon.
+        self.feed(buy(1_060_101, 5e-6, pool_id="POOL-A"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_marks_n, 1)
+        self.assertEqual(position.locked_last_ts, 1_000_100)
+        self.assertEqual(position.locked_last_px, 1e-6)
+        self.assertEqual(position.locked_mark_max_px, 1e-6)
+        self.assertEqual(position.locked_mark_max_ts, 1_000_100)
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_max_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 1)
+
+    def test_older_in_window_event_keeps_min_max_but_not_persisted_latest(self) -> None:
+        self.feed(migrate(poolId="POOL-A", tokensInPool=1_000_000.0))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        # In-window but timestamped between entry and the 1_030_000 mark.
+        self.feed(buy(1_020_000, 5e-7, pool_id="POOL-A"))
+        position = self.lane.positions["MINT"]
+        self.assertEqual(position.locked_marks_n, 3)
+        self.assertEqual(position.locked_mark_min_px, 5e-7)
+        self.assertEqual(position.locked_mark_min_ts, 1_020_000)
+        self.assertEqual(position.locked_mark_max_px, 2e-6)
+        self.assertEqual(position.locked_mark_max_ts, 1_030_000)
+        self.assertEqual(position.locked_last_ts, 1_030_000)
+        self.assertEqual(position.locked_last_px, 2e-6)
+        self.lane.persist_state()
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        restored_pos = restored.positions["MINT"]
+        self.assertEqual(restored_pos.locked_last_ts, 1_030_000)
+        self.assertEqual(restored_pos.locked_last_px, 2e-6)
+        self.assertEqual(restored_pos.locked_marks_n, 3)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_min_px"], 5e-7)
+        self.assertEqual(trade["shadow_locked_max_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_marks_n"], 3)
+
+    def test_restored_locked_mark_that_is_stale_writes_off(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=1_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate(poolId="POOL-A")))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A")))
+        lane.persist_state()
+        restored = StreamMigrateLane(config, {})
+        restored.load_state(now_ms=1_000_200)
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "write_off")
+        self.assertIsNone(trade["shadow_locked_exit_px"])
+        self.assertAlmostEqual(trade["shadow_locked_pnl_sol"], -0.1)
+
+    def test_legacy_state_without_locked_last_recovers_newest_mark(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.lane.persist_state()
+        state_path = Path(self.tmp.name) / "state.json"
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        for row in payload["positions"]:
+            row.pop("locked_last_ts", None)
+            row.pop("locked_last_px", None)
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+
+    def test_invalid_persisted_locked_last_mark_is_rejected(self) -> None:
+        """Issue A: a pre-entry persisted latest mark cannot be restored."""
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=30_000,
+            freshness_ms=60_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate(poolId="POOL-A")))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A")))
+        lane.persist_state()
+        state_path = Path(self.tmp.name) / "state.json"
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        row = payload["positions"][0]
+        row["locked_last_ts"] = 1_000_050
+        row["locked_last_px"] = 5e-7
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        restored = StreamMigrateLane(config, {})
+        restored.load_state(now_ms=1_010_000)
+        restored_pos = restored.positions["MINT"]
+        self.assertEqual(restored_pos.locked_last_ts, 1_000_100)
+        self.assertEqual(restored_pos.locked_last_px, 1e-6)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_000_100, 1e-6)]
+        )
+        self.assertFalse(restored_pos.locked_marks_timestamp_valid)
+        self.assertEqual(restored_pos.locked_marks_unvalidated_n, 1)
+        restored.close_due(1_030_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 1e-6)
+        self.assertEqual(trade["shadow_locked_return_pct"], 0.0)
+        self.assertFalse(trade["shadow_locked_marks_validated"])
+        self.assertEqual(trade["shadow_locked_marks_unvalidated_n"], 1)
+
+    def test_invalid_persisted_min_max_marks_are_dropped(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.feed(buy(1_030_000, 2e-6, pool_id="POOL-A"))
+        self.lane.persist_state()
+        state_path = Path(self.tmp.name) / "state.json"
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        row = payload["positions"][0]
+        row["locked_mark_min_ts"] = 1_000_050
+        row["locked_mark_min_px"] = 5e-7
+        row["locked_mark_max_ts"] = 1_070_000
+        row["locked_mark_max_px"] = 9e-6
+        state_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_040_100)
+        restored_pos = restored.positions["MINT"]
+        self.assertIsNone(restored_pos.locked_mark_min_ts)
+        self.assertIsNone(restored_pos.locked_mark_min_px)
+        self.assertIsNone(restored_pos.locked_mark_max_ts)
+        self.assertIsNone(restored_pos.locked_mark_max_px)
+        self.assertEqual(restored_pos.locked_last_ts, 1_030_000)
+        self.assertEqual(restored_pos.locked_last_px, 2e-6)
+        self.assertEqual(
+            list(restored.locked_prints["MINT"]), [(1_030_000, 2e-6)]
+        )
+        self.assertFalse(restored_pos.locked_marks_timestamp_valid)
+        self.assertEqual(restored_pos.locked_marks_unvalidated_n, 2)
+        restored.close_due(1_060_100)
+        trade = restored.trades[0]
+        self.assertEqual(trade["shadow_locked_status"], "ok")
+        self.assertEqual(trade["shadow_locked_exit_px"], 2e-6)
+        self.assertIsNone(trade["shadow_locked_min_px"])
+        self.assertIsNone(trade["shadow_locked_max_px"])
+
+    def test_foreign_entry_print_is_not_pool_locked(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 2e-6, pool_id="POOL-B"))
+        self.feed(buy(1_030_000, 3e-6, pool_id="POOL-A"))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["migration_pool_id"], "POOL-A")
+        self.assertFalse(trade["entry_pool_locked"])
+        self.assertEqual(trade["shadow_locked_status"], "foreign_entry_print")
+        self.assertIsNone(trade["shadow_locked_exit_px"])
+        self.assertIsNone(trade["shadow_locked_pnl_sol"])
+
+    def test_unknown_entry_print_fails_closed_in_shadow(self) -> None:
+        self.feed(migrate(poolId="POOL-A"))
+        self.feed(buy(1_000_100, 2e-6, pool_id=None))
+        self.feed(buy(1_030_000, 3e-6, pool_id="POOL-A"))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertEqual(trade["migration_pool_id"], "POOL-A")
+        self.assertIsNone(trade["entry_pool_id"])
+        self.assertFalse(trade["entry_pool_locked"])
+        self.assertEqual(trade["shadow_locked_status"], "unknown_entry_print")
+        self.assertIsNone(trade["shadow_locked_pnl_sol"])
+        # Entry is not locked; subsequent matching prints must not be used as a
+        # locked entry mark, so no shadow PnL is emitted.
+        self.assertIsNone(trade["shadow_locked_exit_px"])
+
+    def test_missing_migration_pool_id_fails_closed_in_shadow(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertIsNone(trade["migration_pool_id"])
+        self.assertIsNone(trade["entry_pool_locked"])
+        self.assertEqual(
+            trade["shadow_locked_status"], "missing_migration_pool_id"
+        )
+        self.assertIsNone(trade["shadow_locked_pnl_sol"])
+
+    def test_trade_records_the_entry_impact_provenance(self) -> None:
+        """The pre-registration compares fallback vs guarded cohorts."""
+        self.feed(migrate())
+        pending = self.lane.pending["MINT"]
+        self.lane._open(
+            pending,
+            1_000_100,
+            1e-6,
+            entry_quote={
+                "ok": True,
+                "out_amount": 1_000_000,
+                "price_impact_pct": -62.0,
+                "entry_impact_fallback": True,
+            },
+        )
+        self.feed(buy(1_030_000, 2e-6))
+        self.lane.close_due(1_060_100)
+        trade = self.lane.trades[0]
+        self.assertTrue(trade["entry_impact_fallback"])
+        self.assertEqual(trade["entry_impact_pct"], -62.0)
+
+    def test_mark_log_records_the_intrabar_range(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            mark_log=True,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+        lane.handle_raw(json.dumps(buy(1_010_000, 1.5e-6)))
+        lane.handle_raw(json.dumps(buy(1_020_000, 0.5e-6)))
+        lane.handle_raw(json.dumps(buy(1_030_000, 0.8e-6)))
+        lane.close_due(1_060_100)
+
+        rows = [
+            json.loads(line)
+            for line in (Path(self.tmp.name) / "marks.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["mint"], "MINT")
+        self.assertAlmostEqual(row["min_ret"], -0.5)
+        self.assertAlmostEqual(row["max_ret"], 0.5)
+        self.assertEqual(row["marks_n"], 3)
+        self.assertEqual(row["min_ts"], 1_020_000)
+        self.assertEqual(row["max_ts"], 1_010_000)
+        self.assertAlmostEqual(row["exit_px"], 0.8e-6)
+
+    def test_mark_log_is_off_by_default(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6))
+        self.feed(buy(1_010_000, 1.5e-6))
+        self.lane.close_due(1_060_100)
+        self.assertFalse((Path(self.tmp.name) / "marks.jsonl").exists())
+
+    def test_thin_migration_is_rejected(self) -> None:
+        self.feed(migrate(quoteInPool=20.0))
+        self.assertNotIn("MINT", self.lane.pending)
+        self.assertEqual(self.lane.skips["liquidity_or_pool"], 1)
+
+    def test_non_wsol_quote_is_rejected(self) -> None:
+        # A huge quoteInPool in a non-SOL quote is not 439k SOL of liquidity.
+        self.feed(migrate(quoteMint="USDC", quoteInPool=439_155.0))
+        self.assertNotIn("MINT", self.lane.pending)
+        self.assertEqual(self.lane.skips["non_wsol_quote"], 1)
+
+    def test_pool_outside_allowed_pools_is_rejected(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            allowed_pools=frozenset({"pump-amm"}),
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate(pool="meteora-damm-v2")))
+        self.assertEqual(lane.pending, {})
+        self.assertEqual(lane.skips["liquidity_or_pool"], 1)
+        lane.handle_raw(json.dumps(migrate(mint="PUMP", pool="pump-amm")))
+        self.assertIn("PUMP", lane.pending)
+
+    def test_parse_allowed_pools_rejects_unknown_venues(self) -> None:
+        self.assertEqual(
+            parse_allowed_pools("pump-amm, meteora-damm-v2"),
+            frozenset({"pump-amm", "meteora-damm-v2"}),
+        )
+        self.assertEqual(
+            parse_allowed_pools("pump-amm"), frozenset({"pump-amm"})
+        )
+        with self.assertRaises(Exception):
+            parse_allowed_pools("pump")
+        with self.assertRaises(Exception):
+            parse_allowed_pools("")
+
+    def test_no_buy_in_window_expires(self) -> None:
+        self.feed(migrate())
+        self.lane.expire_pending(1_005_001)
+        self.assertNotIn("MINT", self.lane.pending)
+        self.assertEqual(self.lane.skips["entry_window_expired"], 1)
+
+    def test_entry_deadline_150_ms_takes_a_fast_fill(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_window_ms=5_000,
+            entry_deadline_ms=150,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+        self.assertIn("MINT", lane.positions)
+
+    def test_entry_deadline_150_ms_drops_a_late_fill(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_window_ms=5_000,
+            entry_deadline_ms=150,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_200, 1e-6)))
+        self.assertNotIn("MINT", lane.positions)
+        self.assertNotIn("MINT", lane.pending)
+        self.assertEqual(lane.skips["entry_window_expired"], 1)
+
+    def test_small_buy_does_not_enter(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, notional=0.001))
+        self.assertNotIn("MINT", self.lane.positions)
+
+    def test_first_print_gate_rejects_a_dust_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=0.1)))
+        self.assertNotIn("MINT", lane.positions)
+        self.assertNotIn("MINT", lane.pending)
+        self.assertEqual(lane.skips["first_print_too_small"], 1)
+        self.assertEqual(lane.first_print_accepted, 0)
+        # The abandoned mint must not be revived by a later large print.
+        lane.handle_raw(json.dumps(buy(1_000_120, 1e-6, notional=5.0)))
+        self.assertNotIn("MINT", lane.positions)
+
+    def test_first_print_gate_accepts_a_large_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=0.5)))
+        self.assertIn("MINT", lane.positions)
+        self.assertAlmostEqual(
+            lane.positions["MINT"].entry_notional_sol or 0.0, 0.5
+        )
+        self.assertEqual(lane.skips["first_print_too_small"], 0)
+        self.assertEqual(lane.first_print_accepted, 1)
+
+    def test_first_print_gate_is_off_by_default(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, notional=0.05))
+        self.assertIn("MINT", self.lane.positions)
+        self.assertEqual(self.lane.skips["first_print_too_small"], 0)
+
+    def test_first_print_cap_rejects_a_large_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+            max_first_print_sol=10.0,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=10.0)))
+        self.assertNotIn("MINT", lane.positions)
+        self.assertNotIn("MINT", lane.pending)
+        self.assertEqual(lane.skips["first_print_too_large"], 1)
+        self.assertEqual(lane.first_print_accepted, 0)
+        # The abandoned mint must not be revived by a later small print.
+        lane.handle_raw(json.dumps(buy(1_000_120, 1e-6, notional=1.0)))
+        self.assertNotIn("MINT", lane.positions)
+
+    def test_first_print_cap_accepts_a_smaller_first_buy(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=60_000,
+            freshness_ms=60_000,
+            entry_deadline_ms=150,
+            min_first_print_sol=0.5,
+            max_first_print_sol=10.0,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6, notional=1.0)))
+        self.assertIn("MINT", lane.positions)
+        self.assertEqual(lane.skips["first_print_too_large"], 0)
+        self.assertEqual(lane.first_print_accepted, 1)
+
+    def test_first_print_cap_is_off_by_default(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6, notional=50.0))
+        self.assertIn("MINT", self.lane.positions)
+        self.assertEqual(self.lane.skips["first_print_too_large"], 0)
+
+    def test_stale_mark_writes_off(self) -> None:
+        config = LaneConfig(
+            run_dir=Path(self.tmp.name),
+            record_filters=False,
+            min_liquidity_sol=30.0,
+            horizon_ms=10_000,
+            freshness_ms=1_000,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.handle_raw(json.dumps(migrate()))
+        lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+        lane.close_due(1_010_100)
+        self.assertEqual(len(lane.trades), 1)
+        self.assertEqual(lane.trades[0]["return_pct"], -1.0)
+        self.assertAlmostEqual(lane.trades[0]["pnl_sol"], -0.1)
+        self.assertEqual(lane.trades[0]["exit_reason"], "write_off")
+
+    def test_state_round_trips_open_positions(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6))
+        self.lane.persist_state()
+
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_000_200)
+        self.assertIn("MINT", restored.positions)
+        self.assertEqual(restored.positions["MINT"].entry_ts, 1_000_100)
+
+    def test_quote_counters_restore_from_the_audit_file(self) -> None:
+        rows = [
+            {"kind": "entry", "ok": True},
+            {"kind": "exit", "ok": False},
+            {"kind": "entry", "ok": True},
+        ]
+        (Path(self.tmp.name) / "quotes.jsonl").write_text(
+            "\n".join(json.dumps(row) for row in rows) + "\n",
+            encoding="utf-8",
+        )
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_000_200)
+        self.assertEqual(restored.quote_ok["entry"], 2)
+        self.assertEqual(restored.quote_errors["exit"], 1)
+
+    def test_shutdown_does_not_force_close(self) -> None:
+        self.feed(migrate())
+        self.feed(buy(1_000_100, 1e-6))
+
+        asyncio.run(self.lane.shutdown())
+
+        self.assertEqual(self.lane.trades, [])
+        restored = StreamMigrateLane(self.config, {})
+        restored.load_state(now_ms=1_000_200)
+        self.assertIn("MINT", restored.positions)
+
+
+class QuoteGateTests(unittest.TestCase):
+    """The lane must exercise the same Jupiter endpoints live trading uses."""
+
+    def _lane(self, tmp: str, *, quotes, **overrides) -> StreamMigrateLane:
+        config = LaneConfig(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.2,
+            **overrides,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.quotes = quotes  # type: ignore[assignment]
+        return lane
+
+    def test_entry_is_skipped_when_the_buy_route_is_missing(self) -> None:
+        class NoRoute:
+            async def entry_quote(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+            async def exit_quote(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=NoRoute())
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.05)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(lane.skips["entry_quote_unavailable"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(rows[0]["kind"], "entry")
+            self.assertFalse(rows[0]["ok"])
+            self.assertIn("quote_no_route", rows[0]["error"])
+
+    def test_firstquote_skips_on_the_first_missing_route(self) -> None:
+        """The pre-registered variant: no second ask for an unindexed mint."""
+
+        class NotIndexed:
+            def __init__(self) -> None:
+                self.entry_calls = 0
+
+            async def entry_quote(self, *args, **kwargs):
+                self.entry_calls += 1
+                raise QuoteError("quote_not_ready", "not a valid token mint")
+
+            async def exit_quote(self, *args, **kwargs):
+                raise QuoteError("quote_not_ready", "not a valid token mint")
+
+        async def scenario(tmp: str) -> None:
+            quotes = NotIndexed()
+            lane = self._lane(
+                tmp, quotes=quotes, entry_quote_not_ready_retries=0
+            )
+            pending = PendingEntry(
+                mint="MINT",
+                trigger_ts=1_000_000,
+                expires_ts=int(time.time() * 1000) + 60_000,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+            )
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open(pending, 1_000_000, 1e-6)
+            self.assertEqual(quotes.entry_calls, 1)
+            self.assertEqual(lane.skips["entry_quote_not_ready"], 1)
+            self.assertNotIn("MINT", lane.pending)
+            self.assertEqual(lane.positions, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_retry_count_is_recorded_on_the_trade_row(self) -> None:
+        """The firstquote comparison needs the attempt count after the fact."""
+
+        class Flaky:
+            def __init__(self) -> None:
+                self.entry_calls = 0
+
+            async def entry_quote(self, *args, **kwargs):
+                self.entry_calls += 1
+                if self.entry_calls == 1:
+                    raise QuoteError("quote_not_ready", "not a valid token mint")
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            quotes = Flaky()
+            lane = self._lane(tmp, quotes=quotes)
+            pending = PendingEntry(
+                mint="MINT",
+                trigger_ts=1_000_000,
+                expires_ts=int(time.time() * 1000) + 60_000,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+            )
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open(pending, 1_000_000, 1e-6)
+            self.assertEqual(quotes.entry_calls, 2)
+            self.assertEqual(lane.positions["MINT"].entry_quote_attempts, 2)
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.05)
+            self.assertEqual(lane.trades[0]["entry_quote_attempts"], 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_quote_return_prices_the_round_trip(self) -> None:
+        """The shadow PnL is the two quotes, with nothing added back."""
+        ret, pnl = quote_return(0.2, 210_000_000)
+        self.assertAlmostEqual(ret, 0.05)
+        self.assertAlmostEqual(pnl, 0.01)
+        # The entry quote is the denominator, so a missing side is not priced.
+        self.assertEqual(quote_return(0.0, 210_000_000), (None, None))
+        self.assertEqual(quote_return(0.2, None), (None, None))
+
+    def test_exit_quote_records_the_executable_pnl(self) -> None:
+        """One exit row carries both the booked mark and the quote outcome."""
+
+        class Sellable:
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=210_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Sellable())
+            position = Position(
+                mint="MINT",
+                trigger_ts=1_000_000,
+                entry_ts=1_000_000,
+                entry_px=1e-6,
+                notional_sol=0.2,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+                delay_ms=10,
+                last_px=1e-6,
+                last_ts=1_000_000,
+                entry_out_amount=200_000_000_000,
+            )
+            trade = {
+                "exit_reason": "horizon",
+                "return_pct": 0.04,
+                "pnl_sol": 0.0033,
+            }
+            row = await lane._quote_exit(position, trade)
+            # 0.21 SOL back on 0.20 in, both AMM fees and impacts included.
+            self.assertAlmostEqual(row["quote_return"], 0.05)
+            self.assertAlmostEqual(row["quote_pnl_sol"], 0.01)
+            self.assertEqual(row["notional_sol"], 0.2)
+            self.assertEqual(row["mark_return"], 0.04)
+            self.assertEqual(row["mark_pnl_sol"], 0.0033)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_opens_at_the_print_after_the_quote_succeeds(self) -> None:
+        quoted: list[float] = []
+
+        class Routed:
+            async def entry_quote(self, mint, notional_sol, reference_price_sol, **kwargs):
+                quoted.append(notional_sol)
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            lane.handle_raw(json.dumps(migrate()))
+            # The feed print is far larger than the order the lane places.
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.2e-6, notional=2_823.0)))
+            await asyncio.sleep(0.05)
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.positions["MINT"].entry_ts, 1_000_100)
+            self.assertAlmostEqual(lane.positions["MINT"].entry_px, 1.2e-6)
+            self.assertAlmostEqual(quoted[0], lane.config.notional_sol)
+            lane.handle_raw(json.dumps(buy(1_030_000, 2.4e-6)))
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.05)
+            self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(lane.trades[0]["entry_out_amount"], 100_000_000_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            self.assertEqual(
+                [row["kind"] for row in rows], ["entry", "roundtrip", "exit"]
+            )
+            self.assertTrue(all(row["ok"] for row in rows))
+
+    def test_slow_quote_does_not_erase_a_fast_print(self) -> None:
+        class SlowRouted:
+            async def entry_quote(self, *args, **kwargs):
+                await asyncio.sleep(0.3)
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                )
+
+        async def scenario(tmp: str) -> None:
+            config = LaneConfig(
+                run_dir=Path(tmp),
+                record_filters=False,
+                quote_checks=True,
+                entry_quote_required=True,
+                quote_timeout_s=1.0,
+                entry_window_ms=5_000,
+                entry_deadline_ms=150,
+            )
+            lane = StreamMigrateLane(config, {})
+            lane.quotes = SlowRouted()  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            # A later print must not cancel the accepted fast print while the
+            # Jupiter quote is still in flight.
+            lane.handle_raw(json.dumps(buy(1_000_300, 1.1e-6)))
+            await asyncio.sleep(0.45)
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.positions["MINT"].entry_ts, 1_000_100)
+            self.assertAlmostEqual(lane.positions["MINT"].entry_px, 1e-6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_pause_blocks_new_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LaneConfig(run_dir=Path(tmp), record_filters=False)
+            lane = StreamMigrateLane(config, {})
+            lane.paused = True
+            lane.handle_raw(json.dumps(migrate()))
+            self.assertNotIn("MINT", lane.pending)
+            self.assertEqual(lane.skips["paused"], 1)
+
+
+class QuoteGuardTests(unittest.TestCase):
+    """v3 rejects void or off-market buy routes before they can fill."""
+
+    def _lane(self, tmp: str, quotes, **overrides) -> StreamMigrateLane:
+        config = LaneConfig(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.2,
+            max_entry_price_impact_pct=25.0,
+            max_entry_price_gap=3.0,
+            **overrides,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.quotes = quotes  # type: ignore[assignment]
+        return lane
+
+    @staticmethod
+    def _pending() -> PendingEntry:
+        return PendingEntry(
+            mint="MINT",
+            trigger_ts=1_000_000,
+            expires_ts=1_000_000,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=None,
+        )
+
+    def _reject(self, **quote_overrides) -> str | None:
+        row = {"ok": True, "price_sol": 1e-6, "price_impact_pct": -1.0}
+        row.update(quote_overrides)
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, None)
+            return lane._entry_quote_rejection(row, 1e-6)
+
+    def test_void_impact_is_rejected(self) -> None:
+        self.assertEqual(
+            self._reject(price_impact_pct=-100.0), "entry_quote_impact"
+        )
+
+    def test_impact_below_the_ceiling_passes(self) -> None:
+        self.assertIsNone(self._reject(price_impact_pct=-11.0))
+
+    def test_missing_impact_fails_closed(self) -> None:
+        self.assertEqual(
+            self._reject(price_impact_pct=None), "entry_quote_impact_missing"
+        )
+
+    def test_malformed_impact_fails_closed(self) -> None:
+        self.assertEqual(
+            self._reject(price_impact_pct="nan-ish"),
+            "entry_quote_impact_missing",
+        )
+
+    def test_off_market_quote_is_rejected_both_ways(self) -> None:
+        self.assertEqual(
+            self._reject(price_sol=10e-6), "entry_quote_price_gap"
+        )
+        self.assertEqual(
+            self._reject(price_sol=0.01e-6), "entry_quote_price_gap"
+        )
+
+    def _reject_with(self, lane_kwargs: dict, row: dict) -> str | None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, None, **lane_kwargs)
+            return lane._entry_quote_rejection(row, 1e-6)
+
+    @staticmethod
+    def _bad_impact_row(**overrides) -> dict:
+        row = {
+            "ok": True,
+            "price_sol": 1e-6,
+            "price_impact_pct": -100.0,
+            "direct": {"ok": True, "price_impact_pct": 0.11},
+        }
+        row.update(overrides)
+        return row
+
+    def test_impact_fallback_is_off_by_default(self) -> None:
+        self.assertEqual(
+            self._reject_with({}, self._bad_impact_row()),
+            "entry_quote_impact",
+        )
+
+    def test_impact_fallback_accepts_when_direct_route_is_fine(self) -> None:
+        row = self._bad_impact_row()
+        self.assertIsNone(
+            self._reject_with({"entry_impact_fallback": True}, row)
+        )
+        self.assertTrue(row.get("entry_impact_fallback"))
+
+    def test_impact_fallback_needs_a_direct_quote(self) -> None:
+        row = self._bad_impact_row()
+        row.pop("direct")
+        self.assertEqual(
+            self._reject_with({"entry_impact_fallback": True}, row),
+            "entry_quote_impact",
+        )
+
+    def test_impact_fallback_does_not_excuse_a_price_gap(self) -> None:
+        row = self._bad_impact_row(price_sol=10e-6)
+        self.assertEqual(
+            self._reject_with({"entry_impact_fallback": True}, row),
+            "entry_quote_price_gap",
+        )
+
+    def test_impact_fallback_needs_a_usable_direct_impact(self) -> None:
+        row = self._bad_impact_row(
+            direct={"ok": True, "price_impact_pct": -100.0}
+        )
+        self.assertEqual(
+            self._reject_with({"entry_impact_fallback": True}, row),
+            "entry_quote_impact",
+        )
+
+    def test_live_aggregator_source_is_the_default(self) -> None:
+        self.assertEqual(
+            self._reject_with({"mode": "live"}, self._bad_impact_row()),
+            "entry_quote_impact",
+        )
+
+    def test_price_source_is_ignored_for_paper(self) -> None:
+        # A shared .env may carry the live-only value; paper must keep the
+        # aggregator check rather than silently change contract.
+        self.assertEqual(
+            self._reject_with(
+                {"entry_impact_source": "price"}, self._bad_impact_row()
+            ),
+            "entry_quote_impact",
+        )
+
+    def test_live_price_source_ignores_the_broken_impact_field(self) -> None:
+        row = self._bad_impact_row()
+        self.assertIsNone(
+            self._reject_with(
+                {"mode": "live", "entry_impact_source": "price"}, row
+            )
+        )
+        # No fallback is claimed: live did not route the direct pool.
+        self.assertFalse(row.get("entry_impact_fallback"))
+
+    def test_live_price_source_still_rejects_an_off_market_route(self) -> None:
+        row = self._bad_impact_row(price_sol=10e-6)
+        self.assertEqual(
+            self._reject_with(
+                {"mode": "live", "entry_impact_source": "price"}, row
+            ),
+            "entry_quote_price_gap",
+        )
+        row = self._bad_impact_row(price_sol=0.01e-6)
+        self.assertEqual(
+            self._reject_with(
+                {"mode": "live", "entry_impact_source": "price"}, row
+            ),
+            "entry_quote_price_gap",
+        )
+
+    def test_guarded_entry_does_not_open_and_is_counted(self) -> None:
+        class VoidRoute:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=1_000_000,
+                    price_impact_pct=-100.0,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, VoidRoute())
+            pending = self._pending()
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open(pending, 1_000_000, 1e-6)
+            self.assertEqual(lane.positions, {})
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_quote_impact"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
+class NotificationFormatTests(unittest.TestCase):
+    def test_cash_balance_tracks_realised_pnl_and_open_notional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            self.assertAlmostEqual(lane.balance_sol(), 10.0)
+            lane.trades.append({"pnl_sol": 0.02, "return_pct": 0.2})
+            lane.positions["MINT"] = type(
+                "P", (), {"notional_sol": 0.1, "mint": "MINT"}
+            )()
+            self.assertAlmostEqual(lane.balance_sol(), 9.92)
+            self.assertAlmostEqual(lane.stats()["balance_sol"], 9.92)
+
+    def test_open_and_close_messages_carry_the_quote_status(self) -> None:
+        position = type(
+            "P",
+            (),
+            {
+                "mint": "MINTxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                "pool": "pump-amm",
+                "liquidity_sol": 40.0,
+                "entry_px": 1.23e-6,
+                "entry_ts": 1_000_100,
+                "delay_ms": 120,
+                "notional_sol": 0.1,
+            },
+        )()
+        opened = format_open_message(
+            position,
+            {"ok": True, "ms": 210.0, "price_impact_pct": 0.4},
+            open_count=1,
+            max_open=10,
+            balance_before=10.0,
+            balance_after=9.9,
+        )
+        self.assertIn("POSITION OPENED", opened)
+        self.assertIn("✅ routed · 210 ms", opened)
+        self.assertIn("Balance** · `10.0000 → 9.9000 SOL`", opened)
+        self.assertIn("solscan.io/token/MINT", opened)
+
+        trade = {
+            "mint": "MINTxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "pool": "pump-amm",
+            "exit_reason": "horizon",
+            "return_pct": 0.25,
+            "pnl_sol": 0.02,
+            "entry_ts": 1_000_000,
+            "exit_ts": 1_060_000,
+            "liquidity_sol": 40.0,
+        }
+        stats = {"closed": 1, "pnl_sol": 0.02, "win_rate": 1.0}
+        closed = format_close_message(
+            trade,
+            stats=stats,
+            open_count=0,
+            balance_before=9.9,
+            balance_after=10.02,
+        )
+        self.assertIn("POSITION CLOSED", closed)
+        self.assertIn("Horizon mark", closed)
+        self.assertIn("+25.0%", closed)
+        self.assertIn("Balance** · `9.9000 → 10.0200 SOL`", closed)
+
+
+class RecorderSamplingTests(unittest.TestCase):
+    """CabalSpy bills per call, so sampling must actually skip the request."""
+
+    def _run_recorder(self, sample: float) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LaneConfig(
+                run_dir=Path(tmp),
+                record_filters=True,
+                cabalspy_sample=sample,
+            )
+            recorder = FilterRecorder(config, {})
+            calls = {"cabalspy": 0}
+
+            async def fake_rug(mint: str) -> dict:
+                return {"ms": 1.0}
+
+            async def fake_hel(mint: str) -> dict:
+                return {"ms": 1.0}
+
+            async def fake_cab(mint: str) -> dict:
+                calls["cabalspy"] += 1
+                return {"ms": 1.0}
+
+            recorder._rugcheck = fake_rug  # type: ignore[assignment]
+            recorder._helius = fake_hel  # type: ignore[assignment]
+            recorder._cabalspy = fake_cab  # type: ignore[assignment]
+
+            asyncio.run(recorder._run("MINT", 1, 40.0, "pump-amm"))
+            asyncio.run(recorder.aclose())
+            row = json.loads(
+                (Path(tmp) / "filters.jsonl").read_text(encoding="utf-8")
+            )
+            return calls["cabalspy"], row
+
+    def test_sample_zero_skips_cabalspy(self) -> None:
+        calls, row = self._run_recorder(0.0)
+        self.assertEqual(calls, 0)
+        self.assertEqual(row["cabalspy"], {"skipped": "sampled_out"})
+        self.assertEqual(row["rugcheck"], {"ms": 1.0})
+        self.assertEqual(row["helius"], {"ms": 1.0})
+
+    def test_sample_one_calls_cabalspy(self) -> None:
+        calls, row = self._run_recorder(1.0)
+        self.assertEqual(calls, 1)
+        self.assertEqual(row["cabalspy"], {"ms": 1.0})
+
+
+class _FakeLiveExecutor:
+    """Live executor stand-in: prepare and execute are separate calls."""
+
+    def __init__(
+        self,
+        *,
+        entry: PreparedOrder | LiveExecutionError | None = None,
+        exit_order: PreparedOrder | LiveExecutionError | None = None,
+        balance: float = 1.0,
+        reconcile_state: str = "unknown",
+        execute_error: Exception | None = None,
+        entry_fill: LiveFill | None = None,
+        exit_fill: LiveFill | None = None,
+        fee_sol: float | None = None,
+        deltas: dict[str, float | int] | None = None,
+    ) -> None:
+        self.entry = entry
+        self.exit_order = exit_order
+        self.balance = balance
+        self.reconcile_state = reconcile_state
+        self.execute_error = execute_error
+        self.entry_fill = entry_fill
+        self.exit_fill = exit_fill
+        self.fee_sol = fee_sol
+        self.deltas = deltas
+        self.prepare_buy_calls: list[tuple[str, float]] = []
+        self.prepare_sell_calls: list[tuple[str, int]] = []
+        self.executed: list[str] = []
+        self.balance_calls = 0
+        self.reconciled: list[str | None] = []
+
+    async def sol_balance(self) -> float:
+        self.balance_calls += 1
+        return self.balance
+
+    async def prepare_buy(self, mint: str, notional_sol: float, **_kwargs):
+        self.prepare_buy_calls.append((mint, notional_sol))
+        if isinstance(self.entry, LiveExecutionError):
+            raise self.entry
+        assert self.entry is not None
+        return self.entry
+
+    async def prepare_sell_raw(self, mint: str, raw_amount: int, **_kwargs):
+        self.prepare_sell_calls.append((mint, raw_amount))
+        if isinstance(self.exit_order, LiveExecutionError):
+            raise self.exit_order
+        assert self.exit_order is not None
+        return self.exit_order
+
+    async def execute_prepared(self, prepared, *, before_broadcast=None):
+        self.executed.append(prepared.action)
+        if before_broadcast is not None:
+            await before_broadcast(prepared, "signed", f"sig-{prepared.action}")
+        if self.execute_error is not None:
+            raise self.execute_error
+        fixed = self.entry_fill if prepared.action == "entry" else self.exit_fill
+        if fixed is not None:
+            return fixed
+        return _fill_for(prepared)
+
+    async def reconcile(self, signature: str | None) -> str:
+        self.reconciled.append(signature)
+        return self.reconcile_state
+
+    async def transaction_fee(self, signature: str | None) -> float | None:
+        return self.fee_sol
+
+    async def transaction_deltas(
+        self, signature: str | None, mint: str
+    ) -> dict[str, float | int] | None:
+        return self.deltas
+
+    async def token_balance_raw(self, mint: str) -> int:
+        return 0
+
+    async def close(self) -> None:
+        return None
+
+
+def _prepared_order(
+    *,
+    action: str = "entry",
+    side: str = "buy",
+    mint: str = "MINT",
+    in_amount: int = 20_000_000,
+    out_amount: int = 1_000_000_000,
+    decimals: int = 6,
+    impact: float | None = -0.1,
+    price_sol: float | None = None,
+) -> PreparedOrder:
+    if price_sol is None:
+        if side == "buy":
+            price_sol = (in_amount / 1_000_000_000) / (
+                out_amount / (10**decimals)
+            )
+        else:
+            price_sol = (out_amount / 1_000_000_000) / (
+                in_amount / (10**decimals)
+            )
+    return PreparedOrder(
+        action=action,
+        side=side,
+        mint=mint,
+        in_mint=WSOL_MINT if side == "buy" else mint,
+        out_mint=mint if side == "buy" else WSOL_MINT,
+        in_amount=in_amount,
+        out_amount=out_amount,
+        token_decimals=decimals,
+        price_sol=price_sol,
+        price_impact_pct=impact,
+        router="metis",
+        request_id="rid-1",
+        slippage_bps=50,
+        quoted_at_ms=1_000_050,
+        latency_ms=10,
+        transaction_b64="unsigned",
+        raw={},
+    )
+
+
+def _fill_for(prepared: PreparedOrder, *, confirmed_at_ms: int = 1_000_200) -> LiveFill:
+    if prepared.side == "buy":
+        size = prepared.out_amount / (10**prepared.token_decimals)
+        value_sol = prepared.in_amount / 1_000_000_000
+    else:
+        size = prepared.in_amount / (10**prepared.token_decimals)
+        value_sol = prepared.out_amount / 1_000_000_000
+    quote = FillQuote(
+        price_sol=prepared.price_sol,
+        source="jupiter_live",
+        in_amount=prepared.in_amount,
+        out_amount=prepared.out_amount,
+    )
+    return LiveFill(
+        price_sol=prepared.price_sol,
+        size=size,
+        value_sol=value_sol,
+        signature=f"sig-{prepared.action}",
+        quote=quote,
+        confirmed_at_ms=confirmed_at_ms,
+    )
+
+
+def _live_lane(tmp: str, **overrides) -> StreamMigrateLane:
+    config = LaneConfig(
+        run_dir=Path(tmp),
+        record_filters=False,
+        mode="live",
+        notional_sol=0.02,
+        live_max_notional_sol=0.02,
+        live_min_sol_reserve=0.05,
+        live_max_daily_loss_sol=0.05,
+        max_entry_price_impact_pct=10.0,
+        min_liquidity_sol=30.0,
+        horizon_ms=60_000,
+        freshness_ms=60_000,
+        **overrides,
+    )
+    return StreamMigrateLane(config, {})
+
+
+def _live_lane_with_env(tmp: str, env: dict[str, str], **overrides) -> StreamMigrateLane:
+    config = LaneConfig(
+        run_dir=Path(tmp),
+        record_filters=False,
+        mode="live",
+        notional_sol=0.02,
+        live_max_notional_sol=0.02,
+        live_min_sol_reserve=0.05,
+        live_max_daily_loss_sol=0.05,
+        max_entry_price_impact_pct=10.0,
+        min_liquidity_sol=30.0,
+        horizon_ms=60_000,
+        freshness_ms=60_000,
+        **overrides,
+    )
+    return StreamMigrateLane(config, env)
+
+
+def _intents(tmp: str) -> list[dict]:
+    path = Path(tmp) / "intents.jsonl"
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+class LiveCliTests(unittest.TestCase):
+    """Live needs --execute and LIVE_TRADING_ENABLED=1; paper stays default."""
+
+    def test_defaults_to_paper(self) -> None:
+        args = build_parser().parse_args([])
+        self.assertEqual(args.mode, "paper")
+        self.assertFalse(args.execute)
+
+    def test_allowed_pools_default_and_override(self) -> None:
+        args = build_parser().parse_args([])
+        self.assertEqual(
+            args.allowed_pools,
+            frozenset({"meteora-damm-v2", "pump-amm"}),
+        )
+        args = build_parser().parse_args(["--allowed-pools", "pump-amm"])
+        self.assertEqual(args.allowed_pools, frozenset({"pump-amm"}))
+
+    def test_live_requires_execute_and_the_env_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--env-file",
+                        str(env_file),
+                    ]
+                )
+            with self.assertRaises(SystemExit):
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--env-file",
+                        str(env_file),
+                    ]
+                )
+            with self.assertRaises(SystemExit):
+                main(["--execute", "--env-file", str(env_file)])
+
+    def test_live_refuses_a_notional_above_the_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "LIVE_TRADING_ENABLED=1\nSOLANA_PRIVATE_KEY=x\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--env-file",
+                        str(env_file),
+                        "--notional-sol",
+                        "0.05",
+                        "--live-max-notional-sol",
+                        "0.02",
+                    ]
+                )
+
+
+class LiveLaneTests(unittest.TestCase):
+    """The live path must prepare, guard, then execute exactly once."""
+
+    def test_guard_rejection_costs_one_quote_and_no_execution(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(impact=-25.0)
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.1)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(fake.executed, [])
+            self.assertEqual(len(fake.prepare_buy_calls), 1)
+            self.assertEqual(lane.skips["entry_quote_impact"], 1)
+            self.assertNotIn("MINT", lane.pending)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_prepares_once_then_executes_and_journals(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.2e-6)))
+            await asyncio.sleep(0.1)
+
+            position = lane.positions["MINT"]
+            self.assertTrue(position.live)
+            self.assertEqual(position.entry_ts, 1_000_200)
+            self.assertEqual(position.entry_px, 0.02 / 1000.0)
+            self.assertEqual(position.entry_out_amount, 1_000_000_000)
+            self.assertEqual(position.entry_signature, "sig-entry")
+            self.assertEqual(fake.prepare_buy_calls, [("MINT", 0.02)])
+            self.assertEqual(fake.executed, ["entry"])
+            self.assertAlmostEqual(lane._live_balance or 0.0, 0.98)
+
+            events = [row["event"] for row in _intents(tmp)]
+            self.assertEqual(events, ["prepared", "broadcast", "confirmed"])
+            confirmed = _intents(tmp)[-1]
+            self.assertEqual(confirmed["signature"], "sig-entry")
+            self.assertAlmostEqual(confirmed["value_sol"], 0.02)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_horizon_sells_the_exact_raw_amount(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            lane.close_due(1_060_201)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(fake.prepare_sell_calls, [("MINT", 1_000_000_000)])
+            self.assertEqual(fake.executed, ["entry", "exit"])
+            self.assertEqual(len(lane.trades), 1)
+            trade = lane.trades[0]
+            self.assertTrue(trade["live"])
+            self.assertEqual(trade["exit_reason"], "horizon")
+            self.assertAlmostEqual(trade["pnl_sol"], 0.01)
+            self.assertAlmostEqual(trade["return_pct"], 0.5)
+            self.assertAlmostEqual(lane._live_balance or 0.0, 1.01)
+            self.assertEqual(lane.positions, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_a_timed_out_execute_is_reconciled_not_retried(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                reconcile_state="confirmed",
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+                deltas={
+                    "sol_delta": -0.0201,
+                    "token_delta": 1_000_000_000,
+                    "fee_sol": 0.0001,
+                },
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(fake.executed, ["entry"])
+            self.assertEqual(fake.reconciled, ["sig-entry"])
+            self.assertIsNone(lane.live_blocked_reason)
+            confirmed = _intents(tmp)[-1]
+            self.assertEqual(confirmed["event"], "confirmed")
+            self.assertEqual(confirmed["reconcile"], "confirmed")
+            self.assertAlmostEqual(
+                lane.positions["MINT"].entry_value_sol or 0.0, 0.02
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_a_confirmed_tx_with_unreadable_deltas_is_unresolved(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                reconcile_state="confirmed",
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+                deltas=None,
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            # The signature proves the swap ran, but without the balance
+            # deltas the fill is unknown: do not book the prepared amount.
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(lane.trades, [])
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_execute_timeout"
+            )
+            last = _intents(tmp)[-1]
+            self.assertEqual(last["event"], "unknown")
+            self.assertEqual(last["reconcile"], "confirmed_unverified")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_recovered_exit_keeps_the_executed_fee_and_rent(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=100_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+                deltas={
+                    "sol_delta": 0.03 - 0.000105 + 0.00203928,
+                    "token_delta": -1_000_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0001,
+                    "rent_sol": -0.00203928,
+                    "rent_known": True,
+                },
+            )
+            prepared = _prepared_order(
+                action="exit",
+                side="sell",
+                in_amount=1_000_000_000,
+                out_amount=30_000_000,
+            )
+            fill = await lane._execute_live_prepared(
+                prepared, action="exit", mint="MINT"
+            )
+            assert fill is not None
+            # A recovered exit must carry the real fee and rent, not zero.
+            self.assertTrue(fill.fee_known)
+            self.assertTrue(fill.rent_known)
+            self.assertAlmostEqual(fill.fee_sol, 0.000105)
+            self.assertAlmostEqual(fill.rent_sol, -ATA_RENT_SOL)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "confirmed")
+            self.assertEqual(row["signature"], "sig-exit")
+            self.assertAlmostEqual(row["fee_sol"], 0.000105)
+            self.assertAlmostEqual(row["rent_sol"], -ATA_RENT_SOL)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_deltas_give_the_executed_size_and_ratio(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                deltas={
+                    "sol_delta": -0.1001,
+                    "token_delta": 500_000_000,
+                    "fee_sol": 0.0001,
+                },
+            )
+            state, fill = await lane._reconcile_broadcast(
+                _prepared_order(), "sig"
+            )
+            self.assertEqual(state, "confirmed")
+            self.assertEqual(lane.live.reconciled, ["sig"])  # type: ignore[union-attr]
+            assert fill is not None
+            self.assertAlmostEqual(fill.size, 500.0)
+            self.assertAlmostEqual(fill.value_sol, 0.1)
+            self.assertAlmostEqual(fill.fill_ratio or 0.0, 0.5)
+            self.assertEqual(fill.quote.source, "solana_confirmed_deltas")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_deltas_exclude_tip_and_rent_from_value(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=100_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                fee_sol=0.000005,
+                deltas={
+                    "sol_delta": -0.02214428,
+                    "token_delta": 1_000_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0001,
+                    "rent_sol": 0.00203928,
+                    "rent_known": True,
+                },
+            )
+            state, fill = await lane._reconcile_broadcast(
+                _prepared_order(), "sig"
+            )
+            self.assertEqual(state, "confirmed")
+            assert fill is not None
+            # Swap value is 0.02 SOL; fee, tip and rent are not trade value.
+            self.assertAlmostEqual(fill.value_sol, 0.02)
+            fill = await lane._attach_fee(fill, "MINT")
+            self.assertTrue(fill.fee_known)
+            # Fee ledger books cluster fee + tip once, not twice.
+            self.assertAlmostEqual(fill.fee_sol, 0.000105)
+            self.assertAlmostEqual(fill.value_sol + fill.fee_sol, 0.020105)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_sell_deltas_strip_fee_tip_and_rent_refund(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=100_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed",
+                deltas={
+                    "sol_delta": 0.03 - 0.000005 - 0.0001 + 0.00203928,
+                    "token_delta": -1_000_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0001,
+                    "rent_sol": -0.00203928,
+                    "rent_known": True,
+                },
+            )
+            prepared = _prepared_order(
+                action="exit",
+                side="sell",
+                in_amount=1_000_000_000,
+                out_amount=30_000_000,
+            )
+            state, fill = await lane._reconcile_broadcast(prepared, "sig")
+            self.assertEqual(state, "confirmed")
+            assert fill is not None
+            self.assertAlmostEqual(fill.value_sol, 0.03)
+            self.assertAlmostEqual(fill.size, 1_000.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_an_unknown_execute_blocks_new_entries(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                reconcile_state="not_found",
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_execute_timeout"
+            )
+            self.assertEqual(_intents(tmp)[-1]["event"], "unknown")
+
+            blocked_before = lane.skips["live_blocked"]
+            lane.handle_raw(json.dumps(migrate(mint="OTHER")))
+            self.assertEqual(lane.skips["live_blocked"], blocked_before + 1)
+            self.assertEqual(len(fake.prepare_buy_calls), 1)
+            self.assertNotIn("OTHER", lane.pending)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_resume_never_writes_off_a_live_position(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.handle_raw(json.dumps(migrate()))
+            lane._open(lane.pending["MINT"], 1_000_100, 1e-6)
+            lane.persist_state()
+            self.assertEqual(lane.trades, [])
+
+            restored = _live_lane(tmp)
+            restored.load_state(now_ms=1_100_000)
+            self.assertIn("MINT", restored.positions)
+            self.assertEqual(restored.trades, [])
+            self.assertEqual(
+                restored.live_blocked_reason, "resumed_open_position"
+            )
+
+    def test_confirmed_entry_is_recovered_after_a_crash(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            # Simulate a crash after the broadcast was confirmed but before
+            # the position was written to state.json.
+            lane.positions.clear()
+            lane.persist_state()
+
+            restored = _live_lane(tmp)
+            restored.load_state(now_ms=1_000_300)
+            restored.recover_live_intents()
+
+            position = restored.positions["MINT"]
+            self.assertTrue(position.live)
+            self.assertEqual(position.entry_out_amount, 1_000_000_000)
+            self.assertEqual(position.entry_signature, "sig-entry")
+            self.assertEqual(
+                restored.live_blocked_reason, "resumed_open_position"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_repeated_exit_failures_alert_once(self) -> None:
+        """A stuck live exit must reach the operator, once, not per attempt."""
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_exit_alert_attempts=2)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=LiveExecutionError("quote_not_ready", "no route"),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            alerts: list[str] = []
+            lane._notify = lambda text, **kwargs: alerts.append(text)  # type: ignore[method-assign]
+            position = lane.positions["MINT"]
+            await lane._close_live(position)
+            self.assertEqual(alerts, [])
+            await lane._close_live(position)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("Live exit is not landing", alerts[0])
+            self.assertTrue(position.exit_alerted)
+            await lane._close_live(position)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(lane.skips["live_exit_prepare_failed"], 3)
+            # The position stays on the book and is retried, not dropped.
+            self.assertIn("MINT", lane.positions)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_firstquote_skips_once_in_live_too(self) -> None:
+        """The rule is shared with the live path, not a paper-only overlay."""
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, entry_quote_not_ready_retries=0)
+            fake = _FakeLiveExecutor(
+                entry=LiveExecutionError("quote_not_ready", "not indexed"),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertEqual(len(fake.prepare_buy_calls), 1)
+            self.assertEqual(lane.skips["entry_quote_not_ready"], 1)
+            self.assertEqual(lane.positions, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_fees_are_subtracted_and_latency_is_recorded(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane._live_balance = 1.0
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+                fee_sol=0.00001,
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            lane.close_due(1_060_201)
+            await asyncio.sleep(0.1)
+
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["entry_fee_sol"], 0.00001)
+            self.assertAlmostEqual(trade["exit_fee_sol"], 0.00001)
+            self.assertAlmostEqual(trade["fees_sol"], 0.00002)
+            self.assertTrue(trade["fees_known"])
+            self.assertAlmostEqual(trade["pnl_sol"], 0.01 - 0.00002)
+            expected_ret = (0.03 - 0.00001) / (0.02 + 0.00001) - 1.0
+            self.assertAlmostEqual(trade["return_pct"], expected_ret)
+            self.assertFalse(trade["partial"])
+            self.assertAlmostEqual(lane._live_balance or 0.0, 1.00998)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_jito_tip_is_counted_in_the_fee(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=1_000_000)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+                fee_sol=0.00001,
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            lane.close_due(1_060_201)
+            await asyncio.sleep(0.1)
+
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["entry_fee_sol"], 0.00101)
+            self.assertAlmostEqual(trade["fees_sol"], 0.00202)
+            self.assertTrue(trade["fees_known"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_wallet_drift_blocks_entries_until_reconciled(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(balance=1.0)
+            lane.live = fake  # type: ignore[assignment]
+            lane._live_starting_balance = 1.0
+            lane._started_at = 0
+            fake.balance = 0.5
+            await lane._reconcile_wallet()
+            self.assertTrue(lane.wallet_mismatch)
+            self.assertEqual(lane.live_blocked_reason, "wallet_mismatch")
+
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertEqual(fake.prepare_buy_calls, [])
+            self.assertEqual(lane.skips["live_blocked"], 1)
+
+            fake.balance = 1.0
+            await lane._reconcile_wallet()
+            self.assertFalse(lane.wallet_mismatch)
+            self.assertIsNone(lane.live_blocked_reason)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_stop_closes_open_live_positions(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            self.assertIn("MINT", lane.positions)
+
+            await lane.shutdown()
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(lane.trades[0]["exit_reason"], "stop")
+            self.assertEqual(fake.executed, ["entry", "exit"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_stop_keeps_a_position_it_cannot_sell(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                exit_order=LiveExecutionError(
+                    "live_exit_prepare_failed", "no route"
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            await lane.shutdown()
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.trades, [])
+            self.assertEqual(fake.executed, ["entry"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_state_from_the_wrong_mode_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            paper.persist_state()
+            live = _live_lane(tmp)
+            with self.assertRaises(SystemExit):
+                live.load_state(now_ms=1_000_200)
+
+
+class LiveAccountingTests(unittest.TestCase):
+    """Wallet accounting must separate trade PnL from fees, tips and rent."""
+
+    @staticmethod
+    def _open_position() -> Position:
+        return Position(
+            mint="MINT",
+            trigger_ts=1,
+            entry_ts=1,
+            entry_px=1e-6,
+            notional_sol=0.02,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=200.0,
+            delay_ms=0,
+            last_px=1e-6,
+            last_ts=1,
+            quote_mint=WSOL_MINT,
+            live=True,
+            entry_value_sol=0.02,
+            entry_fee_sol=0.0001,
+            entry_fee_known=True,
+            entry_rent_sol=ATA_RENT_SOL,
+            entry_rent_known=True,
+        )
+
+    def test_locked_rent_leaves_pnl_but_stays_in_the_wallet_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane._live_starting_balance = 1.0
+            lane._started_at = 0
+            position = self._open_position()
+            lane.positions["MINT"] = position
+            self.assertAlmostEqual(
+                lane._ledger_balance(), 1.0 - 0.0201 - ATA_RENT_SOL
+            )
+
+            lane._record_live_trade(
+                position,
+                exit_px=1e-6,
+                exit_value_sol=0.03,
+                exit_signature="sig-exit",
+                exit_ts=2,
+                reason="horizon",
+                exit_fee_sol=0.0001,
+                exit_fee_known=True,
+                exit_rent_sol=-ATA_RENT_SOL,
+                exit_rent_known=True,
+            )
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["pnl_sol"], 0.0098)
+            self.assertTrue(trade["rent_known"])
+            # Rent nets to zero when the account is closed on the exit.
+            self.assertAlmostEqual(lane._ledger_balance(), 1.0098)
+
+    def test_rent_that_stays_locked_remains_a_wallet_deduction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane._live_starting_balance = 1.0
+            lane._started_at = 0
+            position = self._open_position()
+            lane._record_live_trade(
+                position,
+                exit_px=1e-6,
+                exit_value_sol=0.03,
+                exit_signature="sig-exit",
+                exit_ts=2,
+                reason="horizon",
+                exit_fee_sol=0.0001,
+                exit_fee_known=True,
+                # The ATA stayed open, so no rent refund.
+                exit_rent_sol=0.0,
+                exit_rent_known=True,
+            )
+            self.assertAlmostEqual(lane.trades[0]["pnl_sol"], 0.0098)
+            self.assertAlmostEqual(
+                lane._ledger_balance(), 1.0 + 0.0098 - ATA_RENT_SOL
+            )
+
+    def test_entry_preflight_covers_fees_tip_and_rent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(
+                tmp,
+                live_priority_fee_lamports=2_000,
+                live_jito_tip_lamports=100_000,
+            )
+            required = lane._live_entry_requirement(0.1)
+            self.assertAlmostEqual(
+                required, 0.1 + 0.05 + 0.000002 + 0.0001 + 0.000005 + ATA_RENT_SOL
+            )
+            lane.live = _FakeLiveExecutor(balance=required - 1e-9)
+            self.assertFalse(asyncio.run(lane._live_balance_ok(0.1)))
+            lane.live.balance = required
+            self.assertTrue(asyncio.run(lane._live_balance_ok(0.1)))
+
+    def test_missing_executed_amounts_are_rebuilt_from_chain(self) -> None:
+        async def scenario(tmp: str) -> StreamMigrateLane:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                execute_error=LiveExecutionError(
+                    "live_missing_executed_amounts",
+                    "outputAmountResult missing",
+                ),
+                reconcile_state="confirmed",
+                deltas={
+                    "sol_delta": -0.02004428,
+                    "token_delta": 500_000_000,
+                    "fee_sol": 0.000005,
+                    "tip_sol": 0.0,
+                    "rent_sol": ATA_RENT_SOL,
+                    "rent_known": True,
+                },
+            )
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            assert fill is not None
+            self.assertEqual(fill.quote.source, "solana_confirmed_deltas")
+            self.assertAlmostEqual(fill.size, 500.0)
+            self.assertAlmostEqual(fill.value_sol, 0.018)
+            self.assertAlmostEqual(fill.rent_sol, ATA_RENT_SOL)
+            self.assertIsNone(lane.live_blocked_reason)
+            return lane
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = asyncio.run(scenario(tmp))
+        self.assertEqual(lane.live.reconciled, ["sig-entry"])  # type: ignore[union-attr]
+
+
+class IntegrityTests(unittest.TestCase):
+    """The sample is only valid if every trade used the same contract."""
+
+    def test_changed_strategy_is_refused_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(run_dir=Path(tmp), record_filters=False)
+            StreamMigrateLane(LaneConfig(**base), {}).persist_state()
+            changed = StreamMigrateLane(
+                LaneConfig(**base, min_first_print_sol=1.0), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("min_first_print_sol", str(raised.exception))
+
+    def test_identical_strategy_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            ).persist_state()
+            resumed = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            resumed.load_state(now_ms=1_000_000)
+            self.assertEqual(resumed.trades, [])
+
+    def test_legacy_state_without_a_fingerprint_still_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "paper",
+                        "config": {"min_liquidity_sol": 30.0},
+                        "positions": [],
+                        "stats": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertLogs("stream_migrate", level="WARNING") as logs:
+                lane.load_state(now_ms=1_000_000)
+            self.assertTrue(
+                any("predates" in line for line in logs.output), logs.output
+            )
+
+    def test_first_print_counter_survives_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.first_print_accepted = 7
+            lane.skips["first_print_too_small"] = 3
+            lane.persist_state()
+            resumed = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            resumed.load_state(now_ms=1_000_000)
+            self.assertEqual(resumed.first_print_accepted, 7)
+            self.assertEqual(resumed.skips["first_print_too_small"], 3)
+
+    def test_paper_run_holds_the_run_directory_lock(self) -> None:
+        async def scenario(tmp: str) -> dict[str, bool]:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            seen = {"held": False, "blocked": False}
+
+            async def check_lock() -> None:
+                seen["held"] = lane._lock_handle is not None
+                other = StreamMigrateLane(
+                    LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+                )
+                try:
+                    other.acquire_instance_lock()
+                except SystemExit:
+                    seen["blocked"] = True
+                else:
+                    other.release_instance_lock()
+
+            lane.start_notifier = check_lock  # type: ignore[method-assign]
+            lane.log_banner = lambda: None  # type: ignore[method-assign]
+            lane._stop.set()
+            await lane.run()
+            return seen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = asyncio.run(scenario(tmp))
+        self.assertTrue(seen["held"])
+        self.assertTrue(seen["blocked"])
+
+    def test_changed_quote_config_is_refused_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(run_dir=Path(tmp), record_filters=False)
+            StreamMigrateLane(LaneConfig(**base), {}).persist_state()
+            changed = StreamMigrateLane(
+                LaneConfig(**base, quote_slippage_bps=250), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("quote_slippage_bps", str(raised.exception))
+
+    def test_changed_feed_url_is_refused_on_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = dict(run_dir=Path(tmp), record_filters=False)
+            StreamMigrateLane(LaneConfig(**base), {}).persist_state()
+            changed = StreamMigrateLane(
+                LaneConfig(**base, url="wss://other.invalid"), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("url", str(raised.exception))
+
+    def test_changed_live_execution_setting_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _live_lane(tmp).persist_state()
+            changed = _live_lane(tmp, live_priority_fee_lamports=5_000)
+            with self.assertRaises(SystemExit) as raised:
+                changed.load_state(now_ms=1_000_000)
+            self.assertIn("live_priority_fee_lamports", str(raised.exception))
+
+    def test_incomplete_live_fingerprint_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.persist_state()
+            path = Path(tmp) / "state.json"
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            del payload["strategy"]["live_jito_tip_lamports"]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            resumed = _live_lane(tmp)
+            with self.assertRaises(SystemExit) as raised:
+                resumed.load_state(now_ms=1_000_000)
+            self.assertIn("live_jito_tip_lamports", str(raised.exception))
+
+    def test_missing_state_with_history_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "trades.jsonl").write_text(
+                json.dumps({"mint": "MINT", "entry_ts": 1}) + "\n",
+                encoding="utf-8",
+            )
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                lane.load_state(now_ms=1_000_000)
+            self.assertIn("state.json is missing", str(raised.exception))
+
+    def test_corrupt_state_with_history_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "trades.jsonl").write_text(
+                json.dumps({"mint": "MINT", "entry_ts": 1}) + "\n",
+                encoding="utf-8",
+            )
+            (run / "state.json").write_text("{not json", encoding="utf-8")
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                lane.load_state(now_ms=1_000_000)
+            self.assertIn("unreadable", str(raised.exception))
+
+    def test_corrupt_state_without_history_starts_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "state.json").write_text("{not json", encoding="utf-8")
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            lane.load_state(now_ms=1_000_000)
+            self.assertEqual(lane.trades, [])
+
+    def test_legacy_state_with_history_requires_the_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "trades.jsonl").write_text(
+                json.dumps(
+                    {
+                        "mint": "MINT",
+                        "entry_ts": 1,
+                        "exit_ts": 2,
+                        "pnl_sol": 0.01,
+                        "return_pct": 1.0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "mode": "paper",
+                        "config": {"min_liquidity_sol": 30.0},
+                        "positions": [],
+                        "stats": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            refused = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit):
+                refused.load_state(now_ms=1_000_000)
+
+            allowed = StreamMigrateLane(
+                LaneConfig(
+                    run_dir=run,
+                    record_filters=False,
+                    allow_legacy_state=True,
+                ),
+                {},
+            )
+            allowed.load_state(now_ms=1_000_000)
+            self.assertEqual(len(allowed.trades), 1)
+
+    def test_gate_counters_recover_from_a_newer_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            ).persist_state()
+            (run / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "stats": {
+                            "closed": 1,
+                            "first_print_accepted": 12,
+                            "skips": {"first_print_too_small": 8},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            resumed = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            resumed.load_state(now_ms=1_000_000)
+            self.assertEqual(resumed.first_print_accepted, 12)
+            self.assertEqual(resumed.skips["first_print_too_small"], 8)
+
+    def test_summary_persists_counters_while_flat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.first_print_accepted = 5
+            lane.skips["first_print_too_small"] = 2
+            lane.write_summary(force=True)
+            payload = json.loads(
+                (Path(tmp) / "state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["first_print_accepted"], 5)
+            self.assertEqual(payload["skips"]["first_print_too_small"], 2)
+
+
+    def test_summary_with_candidates_is_history_without_state(self) -> None:
+        cases = [
+            {"first_print_accepted": 4},
+            {"skips": {"first_print_too_small": 2}},
+            {"migrations_seen": 3},
+            {"quotes_ok": {"entry": 1}},
+        ]
+        for stats in cases:
+            with self.subTest(stats=stats):
+                with tempfile.TemporaryDirectory() as tmp:
+                    run = Path(tmp)
+                    (run / "summary.json").write_text(
+                        json.dumps(
+                            {"stats": {"closed": 0, "open": 0, **stats}}
+                        ),
+                        encoding="utf-8",
+                    )
+                    lane = StreamMigrateLane(
+                        LaneConfig(run_dir=run, record_filters=False), {}
+                    )
+                    with self.assertRaises(SystemExit) as raised:
+                        lane.load_state(now_ms=1_000_000)
+                    self.assertIn("state.json is missing", str(raised.exception))
+
+    def test_live_fingerprint_includes_signer_and_provider(self) -> None:
+        from solders.keypair import Keypair
+
+        key = Keypair()
+        env = {
+            "LIVE_TRADING_ENABLED": "1",
+            "SOLANA_PRIVATE_KEY": str(key),
+            "SOLANA_RPC_URL": "https://rpc.invalid",
+            "LIVE_MINT_ALLOWLIST": "M1,M2",
+            "JUPITER_BASE_URL": "https://jup.invalid",
+            "LIVE_HTTP_TIMEOUT_S": "9",
+            "LIVE_HTTP_RETRIES": "1",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = LaneConfig(
+                run_dir=Path(tmp),
+                record_filters=False,
+                mode="live",
+                live_priority_fee_lamports=2_000,
+                live_jito_tip_lamports=0,
+            )
+            lane = StreamMigrateLane(cfg, env)
+            fingerprint = lane.strategy_config()
+            self.assertEqual(fingerprint["live_signer"], str(key.pubkey()))
+            self.assertEqual(fingerprint["live_allowlist"], ["M1", "M2"])
+            self.assertEqual(
+                fingerprint["live_base_url"], "https://jup.invalid"
+            )
+            self.assertEqual(fingerprint["live_timeout_s"], 9.0)
+            self.assertEqual(fingerprint["live_retries"], 1)
+            lane.persist_state()
+
+            changed_allowlist = StreamMigrateLane(
+                cfg, {**env, "LIVE_MINT_ALLOWLIST": "M3"}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed_allowlist.load_state(now_ms=1_000_000)
+            self.assertIn("live_allowlist", str(raised.exception))
+
+            changed_signer = StreamMigrateLane(
+                cfg,
+                {
+                    **env,
+                    "SOLANA_PRIVATE_KEY": str(Keypair()),
+                },
+            )
+            with self.assertRaises(SystemExit) as raised:
+                changed_signer.load_state(now_ms=1_000_000)
+            self.assertIn("live_signer", str(raised.exception))
+
+
+class LiveRaceTests(unittest.TestCase):
+    """A confirmed live buy must be booked even if expiry races it."""
+
+    @staticmethod
+    def _pending() -> PendingEntry:
+        return PendingEntry(
+            mint="MINT",
+            trigger_ts=1,
+            expires_ts=2,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=None,
+        )
+
+    def test_in_flight_entry_is_not_expired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            pending = self._pending()
+            pending.in_flight = True
+            lane.pending[pending.mint] = pending
+            lane.expire_pending(now_ms=10_000)
+            self.assertIs(lane.pending.get(pending.mint), pending)
+            pending.in_flight = False
+            lane.expire_pending(now_ms=10_000)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_window_expired"], 1)
+
+    def test_confirmed_fill_books_after_the_pending_disappeared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            prepared = _prepared_order()
+            pending = self._pending()
+            lane.pending[pending.mint] = pending
+            # Simulate the pre-fix race: expiry removes the pending while the
+            # broadcast is awaiting, then the confirmed fill returns.
+            lane.pending.pop(pending.mint, None)
+            fill = _fill_for(prepared)
+            lane._open_live(
+                pending, entry_ts=pending.trigger_ts, entry_px=1e-6, fill=fill
+            )
+            self.assertIn(pending.mint, lane.positions)
+            self.assertEqual(
+                lane.positions[pending.mint].entry_signature, fill.signature
+            )
+            self.assertEqual(len(lane.prints[pending.mint]), 1)
+            # A duplicate callback for the same signature must not reopen it.
+            lane._open_live(
+                pending, entry_ts=pending.trigger_ts, entry_px=1e-6, fill=fill
+            )
+            self.assertEqual(len(lane.prints[pending.mint]), 1)
+
+    def test_ambiguous_broadcast_reconciles_its_own_signature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                reconcile_state="confirmed_unverified",
+                execute_error=LiveExecutionError(
+                    "live_execute_network", "HTTP 502"
+                ),
+            )
+            fill = asyncio.run(
+                lane._execute_live_prepared(
+                    _prepared_order(), action="entry", mint="MINT"
+                )
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(lane.live.reconciled, ["sig-entry"])  # type: ignore[union-attr]
+            self.assertEqual(_intents(tmp)[-1]["signature"], "sig-entry")
+
+
+class BackgroundTaskTests(unittest.TestCase):
+    def test_quote_task_releases_the_inflight_slot_on_error(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            pending = LiveRaceTests._pending()
+            lane.pending[pending.mint] = pending
+
+            async def boom(*_args: object) -> None:
+                raise RuntimeError("quote crashed")
+
+            lane._quoted_open = boom  # type: ignore[assignment]
+            lane._begin_quoted_open(pending, 1, 1e-6)
+            await asyncio.sleep(0.05)
+            self.assertNotIn(pending.mint, lane.quote_inflight)
+            self.assertFalse(lane.quote_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_shutdown_cancels_tracked_rpc_tasks(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            started = asyncio.Event()
+
+            async def forever() -> None:
+                started.set()
+                await asyncio.sleep(3600)
+
+            task = lane._spawn_rpc(forever())
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await lane.shutdown()
+            self.assertTrue(task.cancelled())
+            self.assertFalse(lane._rpc_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_background_task_exception_is_consumed_and_logged(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+
+            async def boom() -> None:
+                raise RuntimeError("rpc crashed")
+
+            task = lane._spawn_rpc(boom())
+            await asyncio.sleep(0.02)
+            self.assertTrue(task.done())
+            self.assertIsInstance(task.exception(), RuntimeError)
+            self.assertFalse(lane._rpc_tasks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
+class LiveHardeningTests(unittest.TestCase):
+    """Live errors are normalized and never leak out of lane tasks."""
+
+    @staticmethod
+    def _position() -> Position:
+        return Position(
+            mint="MINT",
+            trigger_ts=1,
+            entry_ts=1,
+            entry_px=1e-6,
+            notional_sol=0.02,
+            liquidity_sol=40.0,
+            pool="pump-amm",
+            mcap_sol=200.0,
+            delay_ms=0,
+            last_px=1e-6,
+            last_ts=1,
+            quote_mint=WSOL_MINT,
+            entry_out_amount=1_000_000_000,
+            entry_signature="sig-entry",
+            entry_value_sol=0.02,
+            live=True,
+        )
+
+    def test_balance_helpers_catch_unexpected_errors(self) -> None:
+        class _BrokenBalance(_FakeLiveExecutor):
+            async def sol_balance(self) -> float:
+                raise RuntimeError("rpc socket exploded")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _BrokenBalance()  # type: ignore[assignment]
+            self.assertFalse(await lane._live_balance_ok(0.02))
+            await lane._refresh_live_balance()
+            await lane._reconcile_wallet()
+            self.assertIsNone(lane._live_balance)
+            self.assertFalse(lane.wallet_mismatch)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_prepare_unexpected_error_is_a_skip_not_a_crash(self) -> None:
+        class _BrokenPrepare(_FakeLiveExecutor):
+            async def prepare_buy(
+                self, mint: str, notional_sol: float, **_kwargs: object
+            ):
+                raise RuntimeError("prepare crashed")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _BrokenPrepare()  # type: ignore[assignment]
+            pending = LiveRaceTests._pending()
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_quote_unavailable"], 1)
+            self.assertEqual(lane.positions, {})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_guard_crash_is_a_skip_not_a_task_exception(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            def explode(*_args: object, **_kwargs: object) -> str | None:
+                raise RuntimeError("guard exploded")
+
+            lane._entry_quote_rejection = explode  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["entry_quote_invalid"], 1)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(fake.executed, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_malformed_daily_pnl_rows_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            now = int(time.time() * 1000)
+            lane.trades = [
+                {"live": True, "exit_ts": now, "pnl_sol": "not-a-number"},
+                {"live": True, "exit_ts": now, "pnl_sol": 0.25},
+                {"live": False, "exit_ts": now, "pnl_sol": -1.0},
+            ]
+            self.assertAlmostEqual(lane._live_daily_pnl(), 0.25)
+
+    def test_invalid_exit_amount_keeps_the_position_and_skips(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            position.entry_out_amount = "not-a-number"  # type: ignore[assignment]
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(lane.skips["live_exit_bad_amount"], 1)
+            self.assertEqual(fake.executed, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_execution_backstop_blocks_and_drops_pending(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            async def explode(*_args: object, **_kwargs: object):
+                raise RuntimeError("execution exploded")
+
+            lane._execute_live_prepared = explode  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_execute_error"
+            )
+            self.assertEqual(lane.skips["live_execute_error"], 1)
+            self.assertEqual(fake.executed, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_record_failure_blocks_entries_and_keeps_fill_out_of_book(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            def explode(*_args: object, **_kwargs: object) -> None:
+                raise RuntimeError("state write failed")
+
+            lane._open_live = explode  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.positions, {})
+            self.assertEqual(
+                lane.live_blocked_reason, "live_entry_record_failed"
+            )
+            self.assertEqual(lane.skips["live_entry_record_failed"], 1)
+            self.assertEqual(fake.executed, ["entry"])
+            self.assertEqual(_intents(tmp)[-1]["event"], "confirmed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_unwritable_prepared_intent_prevents_broadcast(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            def fail(_row: dict) -> None:
+                raise OSError("disk full")
+
+            lane._append_intent = fail  # type: ignore[method-assign]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(fake.executed, [])
+            self.assertEqual(lane.live_blocked_reason, "live_journal_failed")
+            self.assertEqual(_intents(tmp), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_journal_callback_failure_is_not_ambiguous(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            original_append = lane._append_intent
+
+            def fail_broadcast(row: dict) -> None:
+                if row.get("event") == "broadcast":
+                    raise OSError("disk full")
+                original_append(row)
+
+            lane._append_intent = fail_broadcast  # type: ignore[method-assign]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(fake.reconciled, [])
+            self.assertEqual(lane.live_blocked_reason, "live_journal_failed")
+            events = [row["event"] for row in _intents(tmp)]
+            self.assertNotIn("broadcast", events)
+            self.assertEqual(events, ["prepared", "failed"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_unexpected_execute_error_after_broadcast_is_reconciled(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                execute_error=RuntimeError("transport exploded"),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNone(fill)
+            self.assertEqual(fake.executed, ["entry"])
+            self.assertEqual(fake.reconciled, ["sig-entry"])
+            self.assertEqual(
+                lane.live_blocked_reason,
+                "unresolved_live_execute_unexpected",
+            )
+            last = _intents(tmp)[-1]
+            self.assertEqual(last["event"], "unknown")
+            self.assertEqual(last["reason"], "live_execute_unexpected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_fee_lookup_failure_after_confirmed_fill_keeps_fill(self) -> None:
+        class _BrokenFeeExecutor(_FakeLiveExecutor):
+            async def transaction_deltas(self, signature, mint):
+                raise RuntimeError("rpc failed")
+
+            async def transaction_fee(self, signature):
+                raise RuntimeError("rpc failed")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _BrokenFeeExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNotNone(fill)
+            assert fill is not None
+            self.assertFalse(fill.fee_known)
+            self.assertIsNone(lane.live_blocked_reason)
+            self.assertEqual(_intents(tmp)[-1]["event"], "confirmed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_fill_journal_failure_still_returns_fill_and_blocks(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(entry=_prepared_order())
+            lane.live = fake  # type: ignore[assignment]
+            original_append = lane._append_intent
+
+            def fail_confirmed(row: dict) -> None:
+                if row.get("event") == "confirmed":
+                    raise OSError("disk full")
+                original_append(row)
+
+            lane._append_intent = fail_confirmed  # type: ignore[method-assign]
+            fill = await lane._execute_live_prepared(
+                _prepared_order(), action="entry", mint="MINT"
+            )
+            self.assertIsNotNone(fill)
+            self.assertEqual(lane.live_blocked_reason, "live_journal_failed")
+            events = [row["event"] for row in _intents(tmp)]
+            self.assertEqual(events, ["prepared", "broadcast"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_live_exit_unexpected_prepare_or_execute_keeps_position(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+
+            async def broken_prepare(*_args: object, **_kwargs: object):
+                raise RuntimeError("prepare exploded")
+
+            fake.prepare_sell_raw = broken_prepare  # type: ignore[method-assign]
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(lane.skips["live_exit_prepare_failed"], 1)
+            self.assertEqual(fake.executed, [])
+
+            async def broken_execute(*_args: object, **_kwargs: object):
+                raise RuntimeError("execute exploded")
+
+            fake.prepare_sell_raw = (  # type: ignore[method-assign]
+                _FakeLiveExecutor.prepare_sell_raw.__get__(fake)
+            )
+            lane._execute_live_prepared = (  # type: ignore[method-assign]
+                broken_execute
+            )
+            position.exit_last_attempt_ms = 0
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(lane.skips["live_exit_execute_failed"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_live_exit_persist_failure_still_sells_and_records(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+            original_persist = lane.persist_state
+            calls = {"n": 0}
+
+            def flaky_persist() -> None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("disk full")
+                original_persist()
+
+            lane.persist_state = flaky_persist  # type: ignore[method-assign]
+            await lane._close_live(position)
+            self.assertEqual(fake.executed, ["exit"])
+            self.assertNotIn(position.mint, lane.positions)
+            self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(lane.trades[0]["exit_signature"], "sig-exit")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_exit_record_failure_blocks_retry_and_prevents_double_sell(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            position = self._position()
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                )
+            )
+            lane.live = fake  # type: ignore[assignment]
+
+            def broken_record(*_args: object, **_kwargs: object) -> None:
+                raise RuntimeError("state write failed")
+
+            lane._close_live_position = broken_record  # type: ignore[method-assign]
+            await lane._close_live(position)
+            self.assertIs(lane.positions.get(position.mint), position)
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_exit_record"
+            )
+            self.assertEqual(fake.executed, ["exit"])
+            # The unresolved prefix blocks a scheduled retry.
+            lane._schedule_live_close(position)
+            self.assertEqual(lane._live_close_tasks, set())
+            self.assertEqual(fake.executed, ["exit"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_reclaim_journal_failure_does_not_crash_task(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp, live_reclaim_ata_rent=True
+            )
+            result = CloseResult(
+                mint=AtaReclaimTests.MINT,
+                state="closed",
+                signature="SIG",
+                slot=42,
+                fee_sol=NETWORK_FEE_SOL,
+                refund_sol=ATA_RENT_SOL,
+                net_sol=ATA_RENT_SOL - NETWORK_FEE_SOL,
+            )
+
+            async def fake_close(mint: str, *, timeout_s: float = 30.0):
+                return result
+
+            lane.live.close_account_and_confirm = fake_close  # type: ignore[method-assign]
+
+            def fail(_row: dict) -> None:
+                raise OSError("disk full")
+
+            lane._append_intent = fail  # type: ignore[method-assign]
+            lane._schedule_live_reclaim(AtaReclaimTests.MINT, 1.0)
+            await asyncio.gather(*list(lane._reclaim_handles))
+            self.assertEqual(lane._reclaim_tasks, set())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_run_converts_startup_failures_to_clean_system_exit(self) -> None:
+        class _BrokenBalance(_FakeLiveExecutor):
+            async def sol_balance(self) -> float:
+                raise RuntimeError("rpc down")
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _BrokenBalance()  # type: ignore[assignment]
+            with self.assertRaises(SystemExit) as raised:
+                await lane.run()
+            self.assertIn("live startup balance check failed", str(raised.exception))
+            self.assertIn("RuntimeError: rpc down", str(raised.exception))
+            self.assertIsNone(lane._lock_handle)
+
+            lane2 = _live_lane(tmp)
+            lane2.live = _FakeLiveExecutor(balance=1.0)  # type: ignore[assignment]
+
+            def broken_recover() -> None:
+                raise RuntimeError("intents unreadable")
+
+            lane2.recover_live_intents = broken_recover  # type: ignore[method-assign]
+            with self.assertRaises(SystemExit) as raised:
+                await lane2.run()
+            self.assertIn("live intent recovery failed", str(raised.exception))
+            self.assertIn("RuntimeError: intents unreadable", str(raised.exception))
+            self.assertIsNone(lane2._lock_handle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_shutdown_survives_state_write_failure(self) -> None:
+        class _ClosableLive(_FakeLiveExecutor):
+            def __init__(self) -> None:
+                super().__init__()
+                self.closed = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _ClosableLive()
+            lane.live = fake  # type: ignore[assignment]
+
+            def broken(*_args: object, **_kwargs: object) -> None:
+                raise OSError("disk full")
+
+            lane.persist_state = broken  # type: ignore[method-assign]
+            lane.write_summary = broken  # type: ignore[method-assign]
+            await lane.shutdown()
+            self.assertTrue(fake.closed)
+            self.assertIsNone(lane._lock_handle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_tick_loop_survives_summary_io_failure(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.config.tick_ms = 5
+            calls = {"n": 0}
+
+            def broken(*_args: object, **_kwargs: object) -> None:
+                calls["n"] += 1
+                if calls["n"] >= 3:
+                    lane._stop.set()
+                raise OSError("disk full")
+
+            lane.write_summary = broken  # type: ignore[method-assign]
+            await asyncio.wait_for(lane.tick_loop(), timeout=2)
+            self.assertGreaterEqual(calls["n"], 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_run_converts_startup_persist_failure_to_clean_system_exit(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            lane.live = _FakeLiveExecutor(balance=1.0)  # type: ignore[assignment]
+
+            def broken(*_args: object, **_kwargs: object) -> None:
+                raise OSError("disk full")
+
+            lane.persist_state = broken  # type: ignore[method-assign]
+            with self.assertRaises(SystemExit) as raised:
+                await lane.run()
+            self.assertIn("startup failed", str(raised.exception))
+            self.assertIn("disk full", str(raised.exception))
+            self.assertIsNone(lane._lock_handle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_main_clean_exit_for_malformed_env_and_constructor_crash(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "LIVE_TRADING_ENABLED=1\nSOLANA_PRIVATE_KEY=x\n"
+                "LIVE_HTTP_TIMEOUT_S=nan\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--notional-sol",
+                        "0.02",
+                        "--run-dir",
+                        tmp,
+                        "--env-file",
+                        str(env_file),
+                    ]
+                )
+            self.assertIn("invalid live configuration", str(raised.exception))
+            self.assertIn("LIVE_HTTP_TIMEOUT_S", str(raised.exception))
+
+            env_file.write_text("", encoding="utf-8")
+            with mock.patch(
+                "stream_migrate_lane.StreamMigrateLane",
+                side_effect=RuntimeError("constructor exploded"),
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    main(
+                        [
+                            "--run-dir",
+                            tmp,
+                            "--env-file",
+                            str(env_file),
+                            "--no-notify",
+                            "--status-every-s",
+                            "0",
+                        ]
+                    )
+            self.assertIn("startup failed", str(raised.exception))
+            self.assertIn("constructor exploded", str(raised.exception))
+
+
+class CliValidationTests(unittest.TestCase):
+    def test_rejects_unusable_ranges(self) -> None:
+        cases = [
+            ["--horizon-s", "0"],
+            ["--tick-ms", "0"],
+            ["--entry-window-ms", "0"],
+            ["--max-open", "0"],
+            ["--fee", "1.5"],
+            ["--min-notional-sol", "0"],
+            ["--min-first-print-sol", "-1"],
+            ["--min-liquidity-sol", "-1"],
+        ]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(SystemExit):
+                        main(
+                            [
+                                "--run-dir",
+                                tmp,
+                                "--no-notify",
+                                "--status-every-s",
+                                "0",
+                                *extra,
+                            ]
+                        )
+
+
+class EnvironmentFeeTests(unittest.TestCase):
+    """Fees resolved from .env must drive safety maths and the fingerprint."""
+
+    ENV = {
+        "LIVE_PRIORITY_FEE_LAMPORTS": "1000000",
+        "LIVE_JITO_TIP_LAMPORTS": "2000000",
+        "SOLANA_RPC_URL": "https://rpc.example.invalid/secret-key",
+    }
+
+    def test_entry_requirement_uses_resolved_environment_fees(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane_with_env(tmp, dict(self.ENV))
+            expected = (
+                0.1
+                + 0.05
+                + 0.001
+                + 0.002
+                + NETWORK_FEE_SOL
+                + ATA_RENT_SOL
+            )
+            self.assertAlmostEqual(lane._live_entry_requirement(0.1), expected)
+            # The raw CLI fields stay None; the effective values do not.
+            self.assertIsNone(lane.config.live_priority_fee_lamports)
+            self.assertEqual(
+                lane._effective_priority_fee_lamports(), 1_000_000
+            )
+            self.assertEqual(lane._effective_jito_tip_lamports(), 2_000_000)
+
+    def test_environment_fees_are_fingerprinted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane_with_env(tmp, dict(self.ENV))
+            frozen = lane.strategy_config()
+            self.assertEqual(frozen["live_priority_fee_lamports"], 1_000_000)
+            self.assertEqual(frozen["live_jito_tip_lamports"], 2_000_000)
+            self.assertEqual(
+                frozen["live_rpc_url_sha256"],
+                hashlib.sha256(
+                    self.ENV["SOLANA_RPC_URL"].encode("utf-8")
+                ).hexdigest(),
+            )
+            # The secret-bearing URL itself must never reach state.json.
+            self.assertNotIn(
+                "secret-key", json.dumps(frozen, sort_keys=True)
+            )
+
+    def test_a_changed_rpc_endpoint_changes_the_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            first = _live_lane_with_env(tmp, dict(self.ENV))
+            other = dict(self.ENV)
+            other["SOLANA_RPC_URL"] = "https://other.example.invalid/key"
+            second = _live_lane_with_env(tmp, other)
+            self.assertNotEqual(
+                first.strategy_config()["live_rpc_url_sha256"],
+                second.strategy_config()["live_rpc_url_sha256"],
+            )
+
+    def test_cli_fee_still_wins_over_the_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane_with_env(
+                tmp,
+                dict(self.ENV),
+                live_priority_fee_lamports=0,
+                live_jito_tip_lamports=0,
+            )
+            self.assertEqual(lane._effective_priority_fee_lamports(), 0)
+            self.assertEqual(lane._effective_jito_tip_lamports(), 0)
+
+    def test_main_rejects_environment_fees_over_the_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "LIVE_TRADING_ENABLED=1",
+                        "LIVE_PRIORITY_FEE_LAMPORTS=1000000",
+                        "LIVE_JITO_TIP_LAMPORTS=2000000",
+                        f"SOLANA_PRIVATE_KEY={'1' * 64}",
+                        "SOLANA_RPC_URL=https://rpc.example.invalid/key",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--run-dir",
+                        str(Path(tmp) / "run"),
+                        "--env-file",
+                        str(env_file),
+                        "--notional-sol",
+                        "0.02",
+                        "--live-max-fee-sol",
+                        "0.002",
+                    ]
+                )
+            self.assertIn("exceeds --live-max-fee-sol", str(raised.exception))
+
+
+class CanaryPresetTests(unittest.TestCase):
+    """--preset canary-v8 must match the preregistration exactly."""
+
+    @staticmethod
+    def _args(*extra: str):
+        return build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--run-dir",
+                "/tmp/canary",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+                *extra,
+            ]
+        )
+
+    def test_canary_preset_matches_preregistration(self) -> None:
+        self.assertEqual(CANARY_V8["mode"], "live")
+        self.assertEqual(CANARY_V8["min_liquidity_sol"], 30.0)
+        self.assertEqual(CANARY_V8["allowed_pools"], frozenset({"pump-amm"}))
+        self.assertEqual(CANARY_V8["horizon_s"], 30.0)
+        self.assertEqual(CANARY_V8["entry_deadline_ms"], 150)
+        self.assertEqual(CANARY_V8["min_first_print_sol"], 0.5)
+        self.assertEqual(CANARY_V8["max_first_print_sol"], 0.0)
+        self.assertEqual(CANARY_V8["notional_sol"], 0.1)
+        self.assertEqual(CANARY_V8["max_open"], 1)
+        self.assertEqual(CANARY_V8["max_entry_price_impact_pct"], 25.0)
+        self.assertEqual(CANARY_V8["max_entry_price_gap"], 3.0)
+        # Amendment 1 (2026-12-14, no fills): the aggregator impact field is
+        # dead on fresh pump-amm mints, so the canary guards on the price gap.
+        self.assertEqual(CANARY_V8["entry_impact_source"], "price")
+        self.assertEqual(CANARY_V8["live_max_notional_sol"], 0.1)
+        self.assertEqual(CANARY_V8["live_max_daily_loss_sol"], 0.15)
+        # Safety envelope: these must not be weakenable by a forwarded flag.
+        self.assertEqual(CANARY_V8["live_min_sol_reserve"], 0.05)
+        self.assertEqual(CANARY_V8["live_wallet_drift_sol"], 0.05)
+        self.assertEqual(CANARY_V8["live_reconcile_interval_s"], 300.0)
+        self.assertEqual(CANARY_V8["live_close_on_stop"], True)
+        self.assertEqual(CANARY_V8["live_stop_close_s"], 30.0)
+        self.assertEqual(CANARY_V8["live_close_retry_s"], 5.0)
+        self.assertEqual(CANARY_V8["live_reclaim_ata_rent"], False)
+
+    def test_canary_preset_overwrites_cli_defaults(self) -> None:
+        args = self._args()
+        apply_preset(args)
+        for key, value in CANARY_V8.items():
+            self.assertEqual(getattr(args, key), value)
+        self.assertEqual(args.run_dir, Path("/tmp/canary"))
+        self.assertEqual(args.live_priority_fee_lamports, 2000)
+        self.assertEqual(args.live_jito_tip_lamports, 0)
+
+    def test_canary_preset_overrides_weakening_flags(self) -> None:
+        args = self._args(
+            "--live-reconcile-interval-s", "0", "--no-live-close-on-stop"
+        )
+        apply_preset(args)
+        self.assertEqual(args.live_reconcile_interval_s, 300.0)
+        self.assertTrue(args.live_close_on_stop)
+
+    def test_canary_preset_requires_an_explicit_run_dir(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        with self.assertRaises(SystemExit):
+            apply_preset(args)
+
+    def test_canary_preset_requires_an_explicit_priority_fee(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--run-dir",
+                "/tmp/canary",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        with self.assertRaises(SystemExit) as raised:
+            apply_preset(args)
+        self.assertIn("priority-fee", str(raised.exception))
+
+    def test_canary_preset_requires_an_explicit_tip_policy(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8",
+                "--run-dir",
+                "/tmp/canary",
+                "--live-priority-fee-lamports",
+                "2000",
+            ]
+        )
+        with self.assertRaises(SystemExit) as raised:
+            apply_preset(args)
+        self.assertIn("jito-tip", str(raised.exception))
+
+    def test_canary_preset_does_not_arm_execution(self) -> None:
+        args = self._args()
+        apply_preset(args)
+        self.assertEqual(args.mode, "live")
+        self.assertFalse(args.execute)
+
+    def test_live_fee_budget_is_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / ".env"
+            env.write_text("LIVE_TRADING_ENABLED=1\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--env-file",
+                        str(env),
+                        "--run-dir",
+                        tmp,
+                        "--notional-sol",
+                        "0.02",
+                        "--live-max-notional-sol",
+                        "0.02",
+                        "--live-priority-fee-lamports",
+                        "3000000",
+                        "--live-jito-tip-lamports",
+                        "0",
+                        "--live-max-fee-sol",
+                        "0.0025",
+                        "--no-notify",
+                    ]
+                )
+            self.assertIn("live-max-fee-sol", str(raised.exception))
+
+    def test_canary_preset_freezes_the_whole_fingerprint(self) -> None:
+        """Adding a fingerprint field without pinning it here must fail."""
+        args = self._args()
+        apply_preset(args)
+        lane = StreamMigrateLane(lane_config_from_args(args), {})
+        self.assertEqual(
+            lane.strategy_config(),
+            {
+                "url": DEFAULT_URL,
+                "min_liquidity_sol": 30.0,
+                "allowed_pools": ["pump-amm"],
+                "horizon_ms": 30_000,
+                "tick_ms": 250,
+                "freshness_ms": 60_000,
+                "entry_window_ms": 5_000,
+                "entry_deadline_ms": 150,
+                "min_notional_sol": 0.01,
+                "min_first_print_sol": 0.5,
+                "max_first_print_sol": 0.0,
+                "notional_sol": 0.1,
+                "starting_sol": 0.4,
+                "fee": 0.0125,
+                "max_open": 1,
+                "quote_checks": True,
+                "entry_quote_required": True,
+                "quote_slippage_bps": 50,
+                "quote_max_slippage_bps": 100,
+                "quote_timeout_s": 8.0,
+                "max_entry_price_impact_pct": 25.0,
+                "max_entry_price_gap": 3.0,
+                "entry_impact_fallback": False,
+                "entry_quote_not_ready_retries": 8,
+                "entry_impact_source": "price",
+                "live_max_notional_sol": 0.1,
+                "live_min_sol_reserve": 0.05,
+                "live_max_daily_loss_sol": 0.15,
+                "live_slippage_bps": 50,
+                "live_max_slippage_bps": 100,
+                "live_priority_fee_lamports": 2000,
+                "live_jito_tip_lamports": 0,
+                "live_close_retry_s": 5.0,
+                "live_close_on_stop": True,
+                "live_stop_close_s": 30.0,
+                "live_reclaim_ata_rent": False,
+                "live_wallet_drift_sol": 0.05,
+                "live_reconcile_interval_s": 300.0,
+                "live_max_fee_sol": 0.0025,
+                "live_base_url": DEFAULT_BASE_URL,
+                "live_allowlist": [],
+                "live_timeout_s": 30.0,
+                "live_retries": 2,
+                "live_signer": None,
+                "live_rpc_url_sha256": None,
+            },
+        )
+        self.assertLessEqual(
+            set(STRATEGY_KEYS) | set(LIVE_STRATEGY_KEYS),
+            set(lane.strategy_config()),
+        )
+
+
+class AtaReclaimTests(unittest.IsolatedAsyncioTestCase):
+    """The post-exit rent reclaim is off by default and never touches PnL."""
+
+    MINT = "ReclaimMint111111111111111111111111111111"
+
+    async def _run(self, lane: StreamMigrateLane, result: CloseResult) -> None:
+        async def fake_close(mint: str, *, timeout_s: float = 30.0) -> CloseResult:
+            self.assertEqual(mint, self.MINT)
+            return result
+
+        lane.live.close_account_and_confirm = fake_close  # type: ignore[method-assign]
+        lane._schedule_live_reclaim(self.MINT, 1.0)
+        self.assertEqual(len(lane._reclaim_handles), 1)
+        await asyncio.gather(*list(lane._reclaim_handles))
+
+    async def test_off_by_default_does_not_schedule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            self.assertFalse(lane.config.live_reclaim_ata_rent)
+            lane._schedule_live_reclaim(self.MINT, 1.0)
+            self.assertEqual(lane._reclaim_tasks, set())
+            self.assertEqual(_intents(tmp), [])
+
+    async def test_partial_exit_is_never_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane._schedule_live_reclaim(self.MINT, 0.5)
+            self.assertEqual(lane._reclaim_tasks, set())
+            self.assertEqual(_intents(tmp), [])
+
+    async def test_closed_exit_journals_the_real_refund(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            result = CloseResult(
+                mint=self.MINT,
+                state="closed",
+                signature="SIG",
+                slot=42,
+                fee_sol=NETWORK_FEE_SOL,
+                refund_sol=ATA_RENT_SOL,
+                net_sol=ATA_RENT_SOL - NETWORK_FEE_SOL,
+            )
+            await self._run(lane, result)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_closed")
+            self.assertEqual(row["signature"], "SIG")
+            self.assertTrue(row["refund_known"])
+            self.assertAlmostEqual(row["refund_sol"], ATA_RENT_SOL, places=9)
+
+    async def test_not_empty_is_journaled_as_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            result = CloseResult(
+                mint=self.MINT, state="not_empty", detail="5 raw units"
+            )
+            await self._run(lane, result)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_skipped")
+            self.assertEqual(row["state"], "not_empty")
+            self.assertFalse(row["refund_known"])
+
+    def test_pending_reclaim_skips_done_and_open_mints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [
+                {"mint": "A"},
+                {"mint": "B"},
+                {"mint": "C"},
+                {"mint": "C"},
+            ]
+            lane.positions = {"B": None}  # type: ignore[dict-item]
+            lane._append_intent({"event": "ata_closed", "mint": "A"})
+            self.assertEqual(lane._pending_reclaim_mints(), ["C"])
+
+    def test_pending_reclaim_is_empty_when_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.trades = [{"mint": "A"}]
+            self.assertEqual(lane._pending_reclaim_mints(), [])
+
+
+class DirectRouteMeasurementTests(unittest.TestCase):
+    """The paper quote row carries the direct pool quote beside the route."""
+
+    def _lane(self, tmp: str, *, quotes) -> StreamMigrateLane:
+        config = LaneConfig(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.5,
+        )
+        lane = StreamMigrateLane(config, {})
+        lane.quotes = quotes  # type: ignore[assignment]
+        return lane
+
+    def test_entry_quote_records_direct_pool_and_route_edge(self) -> None:
+        class Routed:
+            async def entry_quote(
+                self, mint, notional_sol, reference_price_sol, **kwargs
+            ):
+                return FillQuote(
+                    price_sol=2e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                    price_impact_pct=-0.5,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=2e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=100_000_000,
+                    router="dflow",
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            raw = migrate(
+                poolId="POOL",
+                tokensInPool=1_000_000.0,
+                quoteInPool=40.0,
+                virtualQuoteInPool=0.0,
+                poolFeeRate=0.003,
+                solRouteFeeRate=0.003,
+            )
+            lane.handle_raw(json.dumps(raw))
+            self.assertIn("MINT", lane._direct_snapshots)
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            entry = next(row for row in rows if row["kind"] == "entry")
+            self.assertTrue(entry["direct"]["ok"])
+            self.assertEqual(
+                entry["direct"]["source"], "pump-amm-reserves"
+            )
+            self.assertAlmostEqual(entry["direct"]["fee_rate"], 0.003)
+            self.assertIn("route", entry)
+            self.assertEqual(entry["route"]["aggregator_router"], "dflow")
+            self.assertIn("aggregator_edge_pct", entry["route"])
+            self.assertAlmostEqual(
+                entry["route"]["aggregator_price_sol"], 2e-6
+            )
+            self.assertTrue(entry["direct_locked"]["ok"])
+            self.assertEqual(entry["direct_locked"]["pool_id"], "POOL")
+            self.assertIn("route_locked", entry)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_exit_quote_records_direct_pool_and_route_edge(self) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=2e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=2.5e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=300_000_000,
+                    router="okx",
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            raw = migrate(
+                poolId="POOL",
+                tokensInPool=1_000_000.0,
+                quoteInPool=40.0,
+                virtualQuoteInPool=0.0,
+                poolFeeRate=0.003,
+                solRouteFeeRate=0.003,
+            )
+            lane.handle_raw(json.dumps(raw))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.15)
+            # In-window selected-pool snapshot for the exit measurement.
+            snapshot_event = buy(1_030_000, 2e-6)
+            snapshot_event.update(
+                {
+                    "poolId": "POOL",
+                    "pool": "pump-amm",
+                    "tokensInPool": 900_000.0,
+                    "quoteInPool": 50.0,
+                    "virtualQuoteInPool": 0.0,
+                    "poolFeeRate": 0.003,
+                    "solRouteFeeRate": 0.003,
+                }
+            )
+            lane.handle_raw(json.dumps(snapshot_event))
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            exit_row = next(row for row in rows if row["kind"] == "exit")
+            self.assertTrue(exit_row["direct"]["ok"])
+            self.assertEqual(
+                exit_row["direct"]["source"], "pump-amm-reserves"
+            )
+            self.assertEqual(exit_row["direct"]["side"], "sell")
+            self.assertIn("route", exit_row)
+            self.assertEqual(exit_row["route"]["side"], "sell")
+            self.assertEqual(
+                exit_row["route"]["aggregator_router"], "okx"
+            )
+            self.assertTrue(exit_row["direct_locked"]["ok"])
+            self.assertEqual(exit_row["direct_locked"]["pool_id"], "POOL")
+            self.assertEqual(
+                exit_row["direct_locked"]["snapshot_ts"], 1_030_000
+            )
+            self.assertIn("route_locked", exit_row)
+            self.assertNotIn("MINT", lane._direct_snapshots)
+            self.assertNotIn("MINT", lane._direct_locked_snapshots)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_locked_snapshot_survives_foreign_pool_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, quotes=None)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            foreign = buy(1_000_100, 1e-6)
+            foreign.update(
+                {
+                    "poolId": "POOL-B",
+                    "pool": "pump-amm",
+                    "tokensInPool": 2_000_000.0,
+                    "quoteInPool": 80.0,
+                    "virtualQuoteInPool": 0.0,
+                    "poolFeeRate": 0.003,
+                    "solRouteFeeRate": 0.003,
+                }
+            )
+            lane.handle_raw(json.dumps(foreign))
+            self.assertEqual(
+                lane._direct_snapshots["MINT"].pool_id, "POOL-B"
+            )
+            self.assertEqual(
+                lane._direct_locked_snapshots["MINT"].pool_id, "POOL-A"
+            )
+            direct = lane._direct_row(
+                "MINT", notional_sol=0.1, token_in=None
+            )
+            locked = lane._direct_row(
+                "MINT", notional_sol=0.1, token_in=None, locked=True
+            )
+            self.assertEqual(direct["pool_id"], "POOL-B")
+            self.assertEqual(locked["pool_id"], "POOL-A")
+            self.assertNotEqual(
+                direct["price_sol"], locked["price_sol"]
+            )
+
+    @staticmethod
+    def _pool_event(
+        ts: int,
+        px: float,
+        *,
+        tokens: float = 1_000_000.0,
+        quote: float = 40.0,
+    ) -> dict:
+        event = buy(ts, px, pool_id="POOL-A")
+        event.update(
+            {
+                "pool": "pump-amm",
+                "tokensInPool": tokens,
+                "quoteInPool": quote,
+                "virtualQuoteInPool": 0.0,
+                "poolFeeRate": 0.003,
+                "solRouteFeeRate": 0.003,
+            }
+        )
+        return event
+
+    def test_post_horizon_locked_snapshot_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, quotes=None)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+            )
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(1_030_000, 2e-6, tokens=900_000.0, quote=50.0)
+                )
+            )
+            self.assertEqual(
+                lane._direct_locked_snapshots["MINT"].timestamp_ms, 1_030_000
+            )
+            # Arrives while the position is still open but is timestamped past
+            # the 60 s holding horizon.
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(
+                        1_060_101, 9e-6, tokens=500_000.0, quote=80.0
+                    )
+                )
+            )
+            locked = lane._direct_locked_snapshots["MINT"]
+            self.assertEqual(locked.timestamp_ms, 1_030_000)
+            self.assertEqual(locked.token_reserve, 900_000.0)
+            self.assertEqual(locked.quote_reserve, 50.0)
+            # The unfiltered direct view still tracks the latest event.
+            self.assertEqual(
+                lane._direct_snapshots["MINT"].timestamp_ms, 1_060_101
+            )
+
+    def test_older_in_window_locked_snapshot_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = self._lane(tmp, quotes=None)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+            )
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(1_030_000, 2e-6, tokens=900_000.0, quote=50.0)
+                )
+            )
+            # In-window but older than the stored selected-pool snapshot.
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(1_020_000, 1.5e-6, tokens=950_000.0, quote=45.0)
+                )
+            )
+            locked = lane._direct_locked_snapshots["MINT"]
+            self.assertEqual(locked.timestamp_ms, 1_030_000)
+            self.assertEqual(locked.token_reserve, 900_000.0)
+            self.assertEqual(locked.quote_reserve, 50.0)
+            self.assertEqual(
+                lane._direct_snapshots["MINT"].timestamp_ms, 1_020_000
+            )
+
+    def test_migration_snapshot_predating_entry_cannot_be_exit_locked_snapshot(
+        self,
+    ) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=200_000_000_000,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=300_000_000,
+                    router="okx",
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(buy(1_000_100, 1e-6, pool_id="POOL-A"))
+            )
+            await asyncio.sleep(0.15)
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            entry = next(row for row in rows if row["kind"] == "entry")
+            self.assertTrue(entry["direct_locked"]["ok"])
+            self.assertEqual(
+                entry["direct_locked"]["snapshot_ts"], 1_000_000
+            )
+            exit_row = next(row for row in rows if row["kind"] == "exit")
+            self.assertFalse(exit_row["direct_locked"]["ok"])
+            self.assertEqual(
+                exit_row["direct_locked"]["error"],
+                "direct_locked_snapshot_outside_holding_window",
+            )
+            self.assertFalse(exit_row["direct"]["ok"])
+            self.assertNotIn("route_locked", exit_row)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_delayed_quote_cannot_store_post_horizon_locked_snapshot(
+        self,
+    ) -> None:
+        class Delayed:
+            def __init__(self) -> None:
+                self.entry_started = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def entry_quote(self, *args, **kwargs):
+                self.entry_started.set()
+                await self.release.wait()
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=200_000_000_000,
+                    router="dflow",
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=amount_raw,
+                    out_amount=300_000_000,
+                    router="okx",
+                )
+
+        async def scenario(tmp: str) -> None:
+            quotes = Delayed()
+            lane = self._lane(tmp, quotes=quotes)
+            lane.handle_raw(
+                json.dumps(
+                    migrate(
+                        poolId="POOL-A",
+                        tokensInPool=1_000_000.0,
+                        quoteInPool=40.0,
+                        virtualQuoteInPool=0.0,
+                        poolFeeRate=0.003,
+                        solRouteFeeRate=0.003,
+                    )
+                )
+            )
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(
+                        1_000_100, 1e-6, tokens=900_000.0, quote=50.0
+                    )
+                )
+            )
+            await asyncio.wait_for(quotes.entry_started.wait(), timeout=1.0)
+            # The accepted entry is still waiting on its Jupiter quote. A
+            # post-horizon selected-pool snapshot must not update the snapshot
+            # reserved for the eventual exit comparison.
+            lane.handle_raw(
+                json.dumps(
+                    self._pool_event(
+                        1_060_101, 9e-6, tokens=500_000.0, quote=80.0
+                    )
+                )
+            )
+            self.assertEqual(
+                lane._direct_locked_snapshots["MINT"].timestamp_ms, 1_000_100
+            )
+            quotes.release.set()
+            await asyncio.sleep(0.15)
+            self.assertEqual(
+                lane.positions["MINT"].entry_ts, 1_000_100
+            )
+            lane.close_due(1_060_100)
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            exit_row = next(row for row in rows if row["kind"] == "exit")
+            self.assertTrue(exit_row["direct_locked"]["ok"])
+            self.assertEqual(
+                exit_row["direct_locked"]["snapshot_ts"], 1_000_100
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_without_pool_reserves_is_marked_unknown(self) -> None:
+        class Routed:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=100_000_000,
+                    out_amount=100_000_000_000,
+                    router="okx",
+                )
+
+            async def sell_quote_raw(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="jupiter",
+                    in_amount=1,
+                    out_amount=1,
+                )
+
+        async def scenario(tmp: str) -> None:
+            lane = self._lane(tmp, quotes=Routed())
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            await asyncio.sleep(0.15)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "quotes.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            entry = next(row for row in rows if row["kind"] == "entry")
+            self.assertFalse(entry["direct"]["ok"])
+            self.assertNotIn("route", entry)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
+if __name__ == "__main__":
+    unittest.main()

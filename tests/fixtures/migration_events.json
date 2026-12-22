@@ -1,0 +1,30 @@
+{
+  "valid_pump_amm": {
+    "action": "migrate",
+    "mint": "MINTv8PrintCap10",
+    "timestamp": 1000,
+    "quoteInPool": 40.0,
+    "quoteMint": "So11111111111111111111111111111111111111112",
+    "pool": "pump-amm",
+    "poolId": "pool-1",
+    "poolFeeRate": 0.003,
+    "marketCapSol": 200.0
+  },
+  "non_wsol_quote": {
+    "action": "migrate",
+    "mint": "MINTusdc",
+    "timestamp": 1000,
+    "quoteInPool": 100.0,
+    "quoteMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "pool": "pump-amm",
+    "marketCapSol": 200.0
+  },
+  "thin_liquidity": {
+    "action": "migrate",
+    "mint": "MINTthin",
+    "timestamp": 1000,
+    "quoteInPool": 29.99,
+    "quoteMint": "So11111111111111111111111111111111111111112",
+    "pool": "pump-amm"
+  }
+}

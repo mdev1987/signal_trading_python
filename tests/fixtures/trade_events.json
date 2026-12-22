@@ -1,0 +1,43 @@
+{
+  "first_buy_ok": {
+    "action": "buy",
+    "mint": "MINTv8PrintCap10",
+    "timestamp": 1050,
+    "priceSol": 0.01,
+    "tokenAmount": 100.0,
+    "quoteAmount": 1.0,
+    "quoteMint": "So11111111111111111111111111111111111111112",
+    "poolId": "pool-1",
+    "pool": "pump-amm"
+  },
+  "first_buy_dust": {
+    "action": "buy",
+    "mint": "MINTv8PrintCap10",
+    "timestamp": 1050,
+    "priceSol": 0.01,
+    "tokenAmount": 30.0,
+    "quoteAmount": 0.3,
+    "quoteMint": "So11111111111111111111111111111111111111112",
+    "poolId": "pool-1"
+  },
+  "first_buy_too_large": {
+    "action": "buy",
+    "mint": "MINTv8PrintCap10",
+    "timestamp": 1050,
+    "priceSol": 0.01,
+    "tokenAmount": 1000.0,
+    "quoteAmount": 10.0,
+    "quoteMint": "So11111111111111111111111111111111111111112",
+    "poolId": "pool-1"
+  },
+  "sell_after_entry": {
+    "action": "sell",
+    "mint": "MINTv8PrintCap10",
+    "timestamp": 1100,
+    "priceSol": 0.012,
+    "tokenAmount": 50.0,
+    "quoteAmount": 0.6,
+    "quoteMint": "So11111111111111111111111111111111111111112",
+    "poolId": "pool-1"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "entry_ok": {
+    "ok": true,
+    "price_sol": 0.0102,
+    "impact_pct": -0.5,
+    "in_amount": 200000000,
+    "out_amount": 19607843,
+    "slippage_bps": 50
+  },
+  "entry_low_impact_fallback": {
+    "ok": true,
+    "price_sol": 0.0101,
+    "impact_pct": -40.0,
+    "in_amount": 200000000,
+    "out_amount": 19800000,
+    "slippage_bps": 100
+  },
+  "exit_ok": {
+    "ok": true,
+    "price_sol": 0.0115,
+    "out_amount": 225000000,
+    "slippage_bps": 50
+  },
+  "entry_timeout": {
+    "ok": false,
+    "error": "quote_timeout: simulated timeout"
+  }
+}
