@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .shared import (
     ATA_RENT_SOL,
+    Any,
     FillQuote,
     LOGGER,
     LiveExecutionError,
@@ -311,6 +312,9 @@ class LiveExecutionMixin:
                             action="entry",
                             mint=pending.mint,
                             pending=pending,
+                            signal_ts=entry_ts,
+                            signal_px=entry_px,
+                            entry_quote_attempts=attempts,
                         )
                     except Exception as exc:  # noqa: BLE001 - task must survive
                         LOGGER.error(
@@ -586,6 +590,9 @@ class LiveExecutionMixin:
         action: str,
         mint: str,
         pending: PendingEntry | None = None,
+        signal_ts: int | None = None,
+        signal_px: float | None = None,
+        entry_quote_attempts: int | None = None,
     ) -> LiveFill | None:
         """Execute a prepared order with intent journaling, reconciliation and accounting."""
         if self.live is None:
@@ -633,6 +640,28 @@ class LiveExecutionMixin:
                 ) from exc
             broadcast_started = True
 
+        journal_metadata: dict[str, Any] = {}
+        if pending is not None:
+            journal_metadata.update(
+                {
+                    "trigger_ts": pending.trigger_ts,
+                    "liquidity_sol": pending.liquidity_sol,
+                    "pool": pending.pool,
+                    "mcap_sol": pending.mcap_sol,
+                    "quote_mint": pending.quote_mint,
+                    "pool_id": pending.pool_id,
+                    "pool_fee_rate": pending.pool_fee_rate,
+                    "entry_notional_sol": pending.accepted_notional_sol,
+                    "entry_pool_id": pending.accepted_pool_id,
+                    "entry_pool_locked": pending.accepted_pool_locked,
+                }
+            )
+        if signal_ts is not None:
+            journal_metadata["signal_ts"] = signal_ts
+        if signal_px is not None:
+            journal_metadata["signal_px"] = signal_px
+        if entry_quote_attempts is not None:
+            journal_metadata["entry_quote_attempts"] = entry_quote_attempts
         prepared_row: dict[str, Any] = {
             "event": "prepared",
             "intent_id": intent_id,
@@ -646,16 +675,7 @@ class LiveExecutionMixin:
             "prepared_at": prepared.quoted_at_ms,
             "at": int(time.time() * 1000),
         }
-        if pending is not None:
-            prepared_row.update(
-                {
-                    "trigger_ts": pending.trigger_ts,
-                    "liquidity_sol": pending.liquidity_sol,
-                    "pool": pending.pool,
-                    "mcap_sol": pending.mcap_sol,
-                    "quote_mint": pending.quote_mint,
-                }
-            )
+        prepared_row.update(journal_metadata)
         try:
             self._append_intent(prepared_row)
         except Exception as exc:  # noqa: BLE001 - no journal, no broadcast
@@ -758,6 +778,7 @@ class LiveExecutionMixin:
                         prepared=prepared,
                         mint=mint,
                         fill=recovered,
+                        metadata=journal_metadata,
                         extra={
                             "reconcile": state,
                             "reason": exc.reason,
@@ -849,6 +870,7 @@ class LiveExecutionMixin:
                 prepared=prepared,
                 mint=mint,
                 fill=fill,
+                metadata=journal_metadata,
             )
         except Exception as journal_exc:  # noqa: BLE001
             LOGGER.error(
@@ -870,6 +892,7 @@ class LiveExecutionMixin:
         prepared: PreparedOrder,
         mint: str,
         fill: LiveFill,
+        metadata: dict[str, Any] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
         """Append one confirmed live intent row with realized fill details."""
@@ -894,6 +917,10 @@ class LiveExecutionMixin:
             "fill_ratio": fill.fill_ratio,
             "at": fill.confirmed_at_ms or int(time.time() * 1000),
         }
+        if action == "entry":
+            row["entry_impact_pct"] = fill.quote.price_impact_pct
+        if metadata:
+            row.update(metadata)
         if extra:
             row.update(extra)
         self._append_intent(row)

@@ -2054,6 +2054,83 @@ class LiveLaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
 
+    def test_live_entry_journal_preserves_provenance_for_recovery(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            prepared = _prepared_order(impact=-2.5)
+            fill = _fill_for(prepared)
+            fill.quote.price_impact_pct = -2.5
+            fake = _FakeLiveExecutor(entry=prepared, entry_fill=fill)
+            lane.live = fake  # type: ignore[assignment]
+            lane.handle_raw(
+                json.dumps(migrate(poolId="POOL-A", poolFeeRate=0.003))
+            )
+            lane.handle_raw(
+                json.dumps(
+                    buy(
+                        1_000_100,
+                        1.2e-6,
+                        notional=0.06,
+                        pool_id="POOL-A",
+                    )
+                )
+            )
+            await asyncio.sleep(0.1)
+
+            position = lane.positions["MINT"]
+            self.assertEqual(position.entry_impact_pct, -2.5)
+            self.assertEqual(position.entry_quote_attempts, 1)
+            self.assertAlmostEqual(position.entry_notional_sol or 0.0, 0.06)
+            self.assertEqual(position.signal_ts, 1_000_100)
+            self.assertAlmostEqual(position.signal_px or 0.0, 1.2e-6)
+            self.assertEqual(position.pool_id, "POOL-A")
+            self.assertAlmostEqual(position.pool_fee_rate or 0.0, 0.003)
+            self.assertEqual(position.entry_pool_id, "POOL-A")
+            self.assertTrue(position.entry_pool_locked)
+
+            rows = _intents(tmp)
+            prepared = rows[0]
+            confirmed = rows[-1]
+            for row in (prepared, confirmed):
+                self.assertEqual(row["signal_ts"], 1_000_100)
+                self.assertAlmostEqual(row["signal_px"], 1.2e-6)
+                self.assertEqual(row["entry_quote_attempts"], 1)
+                self.assertAlmostEqual(row["entry_notional_sol"], 0.06)
+                self.assertEqual(row["pool_id"], "POOL-A")
+                self.assertAlmostEqual(row["pool_fee_rate"], 0.003)
+                self.assertEqual(row["entry_pool_id"], "POOL-A")
+                self.assertTrue(row["entry_pool_locked"])
+            self.assertEqual(confirmed["entry_impact_pct"], -2.5)
+
+            # Simulate a crash after confirmation but before state.json.
+            lane.positions.clear()
+            lane.persist_state()
+            restored = _live_lane(tmp)
+            restored.load_state(now_ms=1_000_300)
+            restored.recover_live_intents()
+
+            recovered = restored.positions["MINT"]
+            self.assertEqual(recovered.entry_impact_pct, -2.5)
+            self.assertEqual(recovered.entry_quote_attempts, 1)
+            self.assertAlmostEqual(
+                recovered.entry_notional_sol or 0.0, 0.06
+            )
+            self.assertEqual(recovered.signal_ts, 1_000_100)
+            self.assertAlmostEqual(recovered.signal_px or 0.0, 1.2e-6)
+            self.assertEqual(recovered.pool_id, "POOL-A")
+            self.assertAlmostEqual(recovered.pool_fee_rate or 0.0, 0.003)
+            self.assertEqual(recovered.entry_pool_id, "POOL-A")
+            self.assertTrue(recovered.entry_pool_locked)
+            self.assertEqual(recovered.locked_marks_n, 1)
+            self.assertTrue(recovered.locked_marks_timestamp_valid)
+            self.assertEqual(
+                list(restored.locked_prints["MINT"]),
+                [(recovered.entry_ts, recovered.entry_px)],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_repeated_exit_failures_alert_once(self) -> None:
         """A stuck live exit must reach the operator, once, not per attempt."""
 
@@ -2642,6 +2719,66 @@ class IntegrityTests(unittest.TestCase):
             )
             self.assertEqual(payload["first_print_accepted"], 5)
             self.assertEqual(payload["skips"]["first_print_too_small"], 2)
+
+    def test_summary_throttle_retries_after_failed_state_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            lane.first_print_accepted = 3
+            real_persist = lane.persist_state
+            calls = {"n": 0}
+
+            def flaky_persist() -> None:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise OSError("disk full")
+                real_persist()
+
+            lane.persist_state = flaky_persist  # type: ignore[method-assign]
+            with self.assertRaises(OSError):
+                lane.write_summary()
+            self.assertEqual(lane._last_summary, 0.0)
+            # The failed tick must not start the 15 s throttle window.
+            lane.write_summary()
+            self.assertEqual(calls["n"], 2)
+            self.assertGreater(lane._last_summary, 0.0)
+            payload = json.loads(
+                (Path(tmp) / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["stats"]["first_print_accepted"], 3)
+
+    def test_summary_throttle_retries_after_failed_summary_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            from stream_lane import persistence
+
+            real_atomic = persistence.atomic_write_json
+            calls = {"n": 0}
+
+            def flaky_atomic(path: Path, payload: object) -> None:
+                if path.name == "summary.json":
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise OSError("disk full")
+                real_atomic(path, payload)
+
+            with mock.patch(
+                "stream_lane.persistence.atomic_write_json",
+                side_effect=flaky_atomic,
+            ):
+                with self.assertRaises(OSError):
+                    lane.write_summary()
+                self.assertEqual(lane._last_summary, 0.0)
+                lane.write_summary()
+                self.assertEqual(calls["n"], 2)
+                self.assertGreater(lane._last_summary, 0.0)
+            payload = json.loads(
+                (Path(tmp) / "summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(payload["mode"], "paper")
 
 
     def test_summary_with_candidates_is_history_without_state(self) -> None:

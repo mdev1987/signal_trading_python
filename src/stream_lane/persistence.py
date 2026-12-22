@@ -104,7 +104,14 @@ class PersistenceMixin:
             return None
         at = int(row.get("at") or time.time() * 1000)
         trigger_ts = int(row.get("trigger_ts") or at)
-        return Position(
+        entry_notional = row.get("entry_notional_sol")
+        pool_fee = row.get("pool_fee_rate")
+        mcap = row.get("mcap_sol")
+        entry_impact = row.get("entry_impact_pct")
+        signal_ts = row.get("signal_ts")
+        signal_px = row.get("signal_px")
+        entry_pool_locked = row.get("entry_pool_locked")
+        position = Position(
             mint=mint,
             trigger_ts=trigger_ts,
             entry_ts=at,
@@ -112,11 +119,7 @@ class PersistenceMixin:
             notional_sol=value_sol,
             liquidity_sol=float(row.get("liquidity_sol") or 0.0),
             pool=str(row.get("pool") or ""),
-            mcap_sol=(
-                float(row["mcap_sol"])
-                if row.get("mcap_sol") is not None
-                else None
-            ),
+            mcap_sol=(float(mcap) if mcap is not None else None),
             delay_ms=at - trigger_ts,
             last_px=price_sol,
             last_ts=at,
@@ -124,9 +127,20 @@ class PersistenceMixin:
             entry_out_amount=(
                 int(row["out_amount"]) if row.get("out_amount") else None
             ),
+            entry_notional_sol=(
+                float(entry_notional) if entry_notional is not None else None
+            ),
+            entry_impact_pct=(
+                float(entry_impact) if entry_impact is not None else None
+            ),
+            entry_quote_attempts=int(row.get("entry_quote_attempts") or 1),
             live=True,
-            signal_ts=trigger_ts,
-            signal_px=price_sol,
+            signal_ts=(
+                int(signal_ts) if signal_ts is not None else trigger_ts
+            ),
+            signal_px=(
+                float(signal_px) if signal_px is not None else price_sol
+            ),
             entry_value_sol=value_sol,
             entry_signature=signature,
             entry_fee_sol=float(row.get("fee_sol") or 0.0),
@@ -136,7 +150,18 @@ class PersistenceMixin:
             entry_sign_ms=row.get("sign_ms"),
             entry_broadcast_ms=row.get("broadcast_ms"),
             entry_fill_ratio=row.get("fill_ratio"),
+            pool_id=str(row.get("pool_id") or ""),
+            pool_fee_rate=(float(pool_fee) if pool_fee is not None else None),
+            entry_pool_id=str(row.get("entry_pool_id") or ""),
+            entry_pool_locked=(
+                bool(entry_pool_locked)
+                if entry_pool_locked is not None
+                else None
+            ),
         )
+        if position.entry_pool_locked:
+            self._seed_locked_marks(position, position.entry_ts, position.entry_px)
+        return position
     def _record_confirmed_exit_recovery(
         self, position: Position, row: dict[str, Any]
     ) -> bool:
@@ -173,6 +198,7 @@ class PersistenceMixin:
         if not self.intents_path.exists():
             return
         latest: dict[str, str] = {}
+        prepared_rows: dict[str, dict[str, Any]] = {}
         confirmed_exits: dict[str, dict[str, Any]] = {}
         confirmed_entries: dict[str, dict[str, Any]] = {}
         try:
@@ -183,19 +209,27 @@ class PersistenceMixin:
             return
         for row in rows:
             key = self._intent_key(row)
-            latest[key] = str(row.get("event") or "")
+            event = str(row.get("event") or "")
+            latest[key] = event
+            if event == "prepared":
+                prepared_rows[key] = row
+                continue
             if (
-                row.get("event") == "confirmed"
+                event == "confirmed"
                 and row.get("action") == "exit"
                 and row.get("mint")
             ):
-                confirmed_exits[str(row["mint"])] = row
+                merged = dict(prepared_rows.get(key) or {})
+                merged.update(row)
+                confirmed_exits[str(row["mint"])] = merged
             elif (
-                row.get("event") == "confirmed"
+                event == "confirmed"
                 and row.get("action") == "entry"
                 and row.get("mint")
             ):
-                confirmed_entries[str(row["mint"])] = row
+                merged = dict(prepared_rows.get(key) or {})
+                merged.update(row)
+                confirmed_entries[str(row["mint"])] = merged
         for mint, row in confirmed_exits.items():
             exit_at = int(row.get("at") or 0)
             position = self.positions.get(mint)
@@ -241,6 +275,10 @@ class PersistenceMixin:
                 continue
             self.positions[mint] = position
             self.prints[mint].append((position.entry_ts, position.entry_px))
+            if position.entry_pool_locked:
+                self.locked_prints[mint].append(
+                    (position.entry_ts, position.entry_px)
+                )
             self.live_blocked_reason = (
                 self.live_blocked_reason or "resumed_open_position"
             )
@@ -773,7 +811,6 @@ class PersistenceMixin:
         now = time.monotonic()
         if not force and now - self._last_summary < 15.0:
             return
-        self._last_summary = now
         # Persist on every summary tick, not only while a position is open.
         # The gate counters live in state.json, and a flat run that only updated
         # summary.json would lose them on the next restart.
@@ -818,3 +855,6 @@ class PersistenceMixin:
         # Atomic replace: the monitor may read summary.json at any moment and
         # must never see a truncated half-written file.
         atomic_write_json(self.summary_path, payload)
+        # Only advance the throttle after both writes succeed, so a transient
+        # disk failure is retried on the next tick instead of waiting 15 s.
+        self._last_summary = time.monotonic()
