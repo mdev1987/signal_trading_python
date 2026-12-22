@@ -427,6 +427,71 @@ class PipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(counters["event_consumer_terminated"], 1)
             self.assertGreaterEqual(counters["feed_disconnects"], 1)
 
+    async def test_critical_handler_failure_interrupts_idle_websocket_and_recovers(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False, notify=False),
+                {},
+            )
+            lane.log_banner = lambda: None  # type: ignore[method-assign]
+            lane._feed_reconnect_initial_backoff_s = 0.01
+            lane._feed_reconnect_max_backoff_s = 0.02
+            first_idle = asyncio.Event()
+            first_socket: dict[str, _IdleWebSocket] = {}
+            old_pipeline: dict[str, object] = {}
+            connects = {"count": 0}
+            states_at_connect: list[str] = []
+
+            async def wait_for_fresh_pending() -> None:
+                for _ in range(500):
+                    if "MINT-C" in lane.pending:
+                        return
+                    await asyncio.sleep(0)
+                raise AssertionError("fresh migration was not processed")
+
+            def fake_connect(*_args: object, **_kwargs: object):
+                connects["count"] += 1
+                states_at_connect.append(lane.feed_health.state)
+                if connects["count"] == 1:
+                    old_pipeline["pipeline"] = lane.event_pipeline
+                    socket = _IdleWebSocket(
+                        [_migrate("MINT-D"), "{not-json"], first_idle
+                    )
+                    first_socket["socket"] = socket
+                    return socket
+                return _FakeWebSocket(
+                    [_migrate("MINT-C")],
+                    lane._stop.set,
+                    before_close=wait_for_fresh_pending,
+                )
+
+            with mock.patch.object(engine_module.websockets, "connect", fake_connect):
+                await asyncio.wait_for(lane.run(), timeout=3.0)
+
+            self.assertEqual(connects["count"], 2)
+            self.assertEqual(states_at_connect[0], "healthy")
+            self.assertNotEqual(states_at_connect[1], "healthy")
+            self.assertTrue(first_socket["socket"].closed)
+            pipeline = old_pipeline.get("pipeline")
+            # The first connection used the original pipeline; it is closed
+            # with a recorded critical handler failure.
+            self.assertIsNotNone(pipeline)
+            self.assertTrue(pipeline.closed)  # type: ignore[attr-defined]
+            self.assertIsNotNone(pipeline.critical_error)  # type: ignore[attr-defined]
+            self.assertTrue(lane.feed_health.healthy)
+            self.assertEqual(lane.feed_health.recoveries, 1)
+            self.assertNotIn("MINT-D", lane.pending)
+            self.assertIn("MINT-C", lane.pending)
+            self.assertEqual(lane.positions, {})
+            counters = lane.metrics.snapshot()["counters"]
+            self.assertEqual(counters["malformed_frames"], 1)
+            self.assertEqual(counters["events_failed_critical"], 1)
+            self.assertEqual(counters["pending_cleared_feed_unhealthy"], 1)
+            self.assertEqual(counters.get("event_consumer_terminated", 0), 0)
+            self.assertGreaterEqual(counters["feed_disconnects"], 1)
+
     async def test_reconnect_rejects_old_migration_and_first_print(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lane = StreamMigrateLane(
