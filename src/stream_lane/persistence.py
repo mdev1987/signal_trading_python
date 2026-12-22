@@ -18,7 +18,7 @@ from .shared import (
     pick_exit_price,
     time,
 )
-from .storage import append_jsonl, atomic_write_json
+from .storage import append_jsonl, atomic_write_json, read_jsonl
 
 
 class PersistenceMixin:
@@ -88,14 +88,87 @@ class PersistenceMixin:
             or row.get("signature")
             or f"{row.get('mint')}:{row.get('prepared_at')}"
         )
+    def _position_from_confirmed_entry(
+        self, mint: str, row: dict[str, Any]
+    ) -> Position | None:
+        """Rebuild an open live position from one confirmed entry intent row."""
+        signature = row.get("signature")
+        if any(
+            trade.get("entry_signature") == signature
+            for trade in self.trades
+        ):
+            return None
+        value_sol = float(row.get("value_sol") or 0.0)
+        price_sol = float(row.get("price_sol") or 0.0)
+        if value_sol <= 0 or price_sol <= 0:
+            return None
+        at = int(row.get("at") or time.time() * 1000)
+        trigger_ts = int(row.get("trigger_ts") or at)
+        return Position(
+            mint=mint,
+            trigger_ts=trigger_ts,
+            entry_ts=at,
+            entry_px=price_sol,
+            notional_sol=value_sol,
+            liquidity_sol=float(row.get("liquidity_sol") or 0.0),
+            pool=str(row.get("pool") or ""),
+            mcap_sol=(
+                float(row["mcap_sol"])
+                if row.get("mcap_sol") is not None
+                else None
+            ),
+            delay_ms=at - trigger_ts,
+            last_px=price_sol,
+            last_ts=at,
+            quote_mint=str(row.get("quote_mint") or ""),
+            entry_out_amount=(
+                int(row["out_amount"]) if row.get("out_amount") else None
+            ),
+            live=True,
+            signal_ts=trigger_ts,
+            signal_px=price_sol,
+            entry_value_sol=value_sol,
+            entry_signature=signature,
+            entry_fee_sol=float(row.get("fee_sol") or 0.0),
+            entry_fee_known=bool(row.get("fee_known")),
+            entry_rent_sol=float(row.get("rent_sol") or 0.0),
+            entry_rent_known=bool(row.get("rent_known")),
+            entry_sign_ms=row.get("sign_ms"),
+            entry_broadcast_ms=row.get("broadcast_ms"),
+            entry_fill_ratio=row.get("fill_ratio"),
+        )
+    def _record_confirmed_exit_recovery(
+        self, position: Position, row: dict[str, Any]
+    ) -> bool:
+        """Book a confirmed exit journal row, without touching the live balance."""
+        exit_at = int(row.get("at") or 0)
+        value_sol = float(row.get("value_sol") or 0.0)
+        if value_sol <= 0:
+            return False
+        self._record_live_trade(
+            position,
+            exit_px=float(row.get("price_sol") or 0.0) or position.last_px,
+            exit_value_sol=value_sol,
+            exit_signature=row.get("signature"),
+            exit_ts=exit_at or int(time.time() * 1000),
+            reason="resume_confirmed",
+            exit_fee_sol=float(row.get("fee_sol") or 0.0),
+            exit_fee_known=bool(row.get("fee_known")),
+            exit_rent_sol=float(row.get("rent_sol") or 0.0),
+            exit_rent_known=bool(row.get("rent_known")),
+            update_balance=False,
+        )
+        return True
     def recover_live_intents(self) -> None:
         """Reconcile the intent journal before any new entry.
 
         A ``broadcast`` or ``unknown`` intent with no terminal row cannot be
         retried safely: the transaction may already be on chain. A
         ``confirmed`` exit means the position was sold even if the process died
-        before appending the trade, so it is recorded here. Entries stay blocked
-        until an operator resolves any remaining unknown.
+        before appending the trade, so it is recorded here. A confirmed entry
+        followed by its confirmed exit can be booked as one closed trade even
+        if state.json had not yet been updated. Entries stay blocked until an
+        operator resolves any remaining unknown.
         """
         if not self.intents_path.exists():
             return
@@ -103,18 +176,12 @@ class PersistenceMixin:
         confirmed_exits: dict[str, dict[str, Any]] = {}
         confirmed_entries: dict[str, dict[str, Any]] = {}
         try:
-            lines = self.intents_path.read_text(encoding="utf-8").splitlines()
+            rows = list(read_jsonl(self.intents_path))
         except OSError as exc:
             self.live_blocked_reason = "intents_unreadable"
             LOGGER.error("live intents unreadable: %s", exc)
             return
-        for line in lines:
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(row, dict):
-                continue
+        for row in rows:
             key = self._intent_key(row)
             latest[key] = str(row.get("event") or "")
             if (
@@ -130,82 +197,50 @@ class PersistenceMixin:
             ):
                 confirmed_entries[str(row["mint"])] = row
         for mint, row in confirmed_exits.items():
+            exit_at = int(row.get("at") or 0)
             position = self.positions.get(mint)
             if position is None:
+                # The process may have died after the entry confirmed and even
+                # after its exit confirmed, before state.json was updated.
+                entry_row = confirmed_entries.get(mint)
+                if entry_row is None:
+                    continue
+                entry_at = int(entry_row.get("at") or 0)
+                if exit_at and exit_at < entry_at:
+                    continue
+                if float(row.get("value_sol") or 0.0) <= 0:
+                    continue
+                recovered = self._position_from_confirmed_entry(
+                    mint, entry_row
+                )
+                if recovered is None:
+                    continue
+                if self._record_confirmed_exit_recovery(recovered, row):
+                    LOGGER.warning(
+                        "recovered confirmed live entry+exit for %s", mint
+                    )
                 continue
-            exit_at = int(row.get("at") or 0)
             if exit_at and exit_at < position.entry_ts:
                 # An older exit for the same mint must not close a newer entry.
                 continue
-            value_sol = float(row.get("value_sol") or 0.0)
-            if value_sol <= 0:
-                continue
-            self._record_live_trade(
-                position,
-                exit_px=float(row.get("price_sol") or 0.0) or position.last_px,
-                exit_value_sol=value_sol,
-                exit_signature=row.get("signature"),
-                exit_ts=exit_at or int(time.time() * 1000),
-                reason="resume_confirmed",
-                exit_fee_sol=float(row.get("fee_sol") or 0.0),
-                exit_fee_known=bool(row.get("fee_known")),
-                exit_rent_sol=float(row.get("rent_sol") or 0.0),
-                exit_rent_known=bool(row.get("rent_known")),
-            )
+            self._record_confirmed_exit_recovery(position, row)
         for mint, row in confirmed_entries.items():
             if mint in self.positions:
                 continue
             exit_row = confirmed_exits.get(mint)
-            if exit_row is not None and int(
-                exit_row.get("at") or 0
-            ) >= int(row.get("at") or 0):
+            if exit_row is not None:
+                entry_at = int(row.get("at") or 0)
+                exit_at = int(exit_row.get("at") or 0)
+                if (
+                    exit_at >= entry_at
+                    and float(exit_row.get("value_sol") or 0.0) > 0
+                ):
+                    continue
+            position = self._position_from_confirmed_entry(mint, row)
+            if position is None:
                 continue
-            signature = row.get("signature")
-            if any(
-                trade.get("entry_signature") == signature
-                for trade in self.trades
-            ):
-                continue
-            value_sol = float(row.get("value_sol") or 0.0)
-            price_sol = float(row.get("price_sol") or 0.0)
-            if value_sol <= 0 or price_sol <= 0:
-                continue
-            at = int(row.get("at") or time.time() * 1000)
-            trigger_ts = int(row.get("trigger_ts") or at)
-            self.positions[mint] = Position(
-                mint=mint,
-                trigger_ts=trigger_ts,
-                entry_ts=at,
-                entry_px=price_sol,
-                notional_sol=value_sol,
-                liquidity_sol=float(row.get("liquidity_sol") or 0.0),
-                pool=str(row.get("pool") or ""),
-                mcap_sol=(
-                    float(row["mcap_sol"])
-                    if row.get("mcap_sol") is not None
-                    else None
-                ),
-                delay_ms=at - trigger_ts,
-                last_px=price_sol,
-                last_ts=at,
-                quote_mint=str(row.get("quote_mint") or ""),
-                entry_out_amount=(
-                    int(row["out_amount"]) if row.get("out_amount") else None
-                ),
-                live=True,
-                signal_ts=trigger_ts,
-                signal_px=price_sol,
-                entry_value_sol=value_sol,
-                entry_signature=signature,
-                entry_fee_sol=float(row.get("fee_sol") or 0.0),
-                entry_fee_known=bool(row.get("fee_known")),
-                entry_rent_sol=float(row.get("rent_sol") or 0.0),
-                entry_rent_known=bool(row.get("rent_known")),
-                entry_sign_ms=row.get("sign_ms"),
-                entry_broadcast_ms=row.get("broadcast_ms"),
-                entry_fill_ratio=row.get("fill_ratio"),
-            )
-            self.prints[mint].append((at, price_sol))
+            self.positions[mint] = position
+            self.prints[mint].append((position.entry_ts, position.entry_px))
             self.live_blocked_reason = (
                 self.live_blocked_reason or "resumed_open_position"
             )
@@ -356,9 +391,13 @@ class PersistenceMixin:
                 summary = json.loads(
                     self.summary_path.read_text(encoding="utf-8")
                 )
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
+                return True
+            if not isinstance(summary, dict):
                 return True
             stats = summary.get("stats") or {}
+            if not isinstance(stats, dict):
+                return True
             try:
                 if int(stats.get("closed") or 0) > 0:
                     return True
@@ -373,9 +412,9 @@ class PersistenceMixin:
                     return True
                 if int(stats.get("migrations_seen") or 0) > 0:
                     return True
-                if any(
-                    int(count or 0) > 0
-                    for count in (stats.get("skips") or {}).values()
+                skips = stats.get("skips") or {}
+                if isinstance(skips, dict) and any(
+                    int(count or 0) > 0 for count in skips.values()
                 ):
                     return True
                 if float(stats.get("filter_credits_spent") or 0) > 0:
@@ -383,28 +422,18 @@ class PersistenceMixin:
                 if int(stats.get("cabalspy_calls") or 0) > 0:
                     return True
                 for key in ("quotes_ok", "quotes_failed"):
-                    if any(
-                        int(count or 0) > 0
-                        for count in (stats.get(key) or {}).values()
+                    counts = stats.get(key) or {}
+                    if isinstance(counts, dict) and any(
+                        int(count or 0) > 0 for count in counts.values()
                     ):
                         return True
             except (TypeError, ValueError):
                 return True
         return False
-    def _restore_counters_from_summary(self) -> None:
-        """Recover cumulative gate counters from ``summary.json``.
-
-        ``state.json`` is written on lifecycle events and every summary tick,
-        so the two can disagree after a hard kill. Both counters only grow, so
-        the larger value is the safe one.
-        """
-        if not self.summary_path.exists():
+    def _merge_persisted_counters(self, stats: Any) -> None:
+        """Merge monotonic counters from a persisted stats snapshot."""
+        if not isinstance(stats, dict):
             return
-        try:
-            summary = json.loads(self.summary_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        stats = summary.get("stats") or {}
         accepted = stats.get("first_print_accepted")
         try:
             if accepted is not None:
@@ -413,45 +442,89 @@ class PersistenceMixin:
                 )
         except (TypeError, ValueError):
             pass
-        for reason, count in (stats.get("skips") or {}).items():
-            try:
-                value = int(count)
-            except (TypeError, ValueError):
+        skips = stats.get("skips") or {}
+        if isinstance(skips, dict):
+            for reason, count in skips.items():
+                try:
+                    value = int(count)
+                except (TypeError, ValueError):
+                    continue
+                key = str(reason)
+                if value > self.skips.get(key, 0):
+                    self.skips[key] = value
+        for source_key, target in (
+            ("quotes_ok", self.quote_ok),
+            ("quotes_failed", self.quote_errors),
+        ):
+            counts = stats.get(source_key) or {}
+            if not isinstance(counts, dict):
                 continue
-            key = str(reason)
-            if value > self.skips.get(key, 0):
-                self.skips[key] = value
+            for kind, count in counts.items():
+                try:
+                    value = int(count)
+                except (TypeError, ValueError):
+                    continue
+                key = str(kind)
+                if value > target.get(key, 0):
+                    target[key] = value
+    def _restore_counters_from_summary(self) -> None:
+        """Recover cumulative counters from ``summary.json``.
+
+        ``state.json`` is written on lifecycle events and every summary tick,
+        so the two can disagree after a hard kill. Counters only grow, so the
+        larger value is the safe one.
+        """
+        if not self.summary_path.exists():
+            return
+        try:
+            summary = json.loads(self.summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(summary, dict):
+            return
+        self._merge_persisted_counters(summary.get("stats") or {})
     def load_state(self, now_ms: int | None = None) -> None:
         """Load trades, quote counters and persisted state, restoring live/paper positions."""
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        if self.trades_path.exists():
-            with self.trades_path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        trade = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    self.trades.append(trade)
-                    self.seen_trades.add(
-                        (trade.get("mint", ""), int(trade.get("entry_ts", 0)))
+        try:
+            for trade in read_jsonl(self.trades_path):
+                mint = trade.get("mint")
+                try:
+                    entry_ts = int(trade.get("entry_ts", 0))
+                except (TypeError, ValueError, OverflowError):
+                    LOGGER.warning(
+                        "skipping trades.jsonl row with invalid entry_ts"
                     )
-        if self.quotes_path.exists():
-            with self.quotes_path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        row = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    kind = row.get("kind")
-                    if kind not in ("entry", "roundtrip", "exit"):
-                        continue
-                    if row.get("ok"):
-                        self.quote_ok[kind] += 1
-                    else:
-                        self.quote_errors[kind] += 1
+                    continue
+                if not isinstance(mint, str) or not mint:
+                    LOGGER.warning("skipping trades.jsonl row without a mint")
+                    continue
+                key = (mint, entry_ts)
+                if key in self.seen_trades:
+                    LOGGER.warning(
+                        "skipping duplicate trade row for %s at %s",
+                        mint,
+                        entry_ts,
+                    )
+                    continue
+                self.trades.append(trade)
+                self.seen_trades.add(key)
+        except OSError as exc:
+            raise SystemExit(
+                f"trades.jsonl is unreadable ({exc}); restore it or start a "
+                "new --run-dir"
+            ) from exc
+        try:
+            for row in read_jsonl(self.quotes_path):
+                kind = row.get("kind")
+                if kind not in ("entry", "roundtrip", "exit"):
+                    continue
+                if row.get("ok"):
+                    self.quote_ok[kind] += 1
+                else:
+                    self.quote_errors[kind] += 1
+        except OSError as exc:
+            LOGGER.warning("quotes.jsonl unreadable: %s", exc)
         if not self.state_path.exists():
             if self._has_run_history():
                 raise SystemExit(
@@ -461,7 +534,9 @@ class PersistenceMixin:
             return
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            if not isinstance(payload, dict):
+                raise ValueError("state.json root is not a JSON object")
+        except (OSError, ValueError) as exc:
             if self._has_run_history():
                 raise SystemExit(
                     "history exists in this run directory but state.json is "
@@ -475,21 +550,66 @@ class PersistenceMixin:
                 f"state.json is {state_mode} mode; refusing to load it in "
                 f"{self.config.mode} mode"
             )
+        raw_positions = payload.get("positions")
+        if raw_positions is None:
+            raw_positions = []
+        elif not isinstance(raw_positions, list):
+            raise SystemExit(
+                "state.json positions field is malformed; restore it or start "
+                "a new --run-dir"
+            )
         self._check_strategy(payload)
-        self.first_print_accepted = int(
-            payload.get("first_print_accepted") or 0
-        )
-        for reason, count in (payload.get("skips") or {}).items():
-            try:
-                self.skips[str(reason)] += int(count)
-            except (TypeError, ValueError):
-                continue
+        if (
+            self.config.mode == "live"
+            and payload.get("live_blocked_reason") == "wallet_mismatch"
+        ):
+            # Keep the safety block across a restart until reconciliation
+            # confirms the wallet actually matches the ledger again.
+            self.wallet_mismatch = True
+            self.live_blocked_reason = "wallet_mismatch"
+        try:
+            self.first_print_accepted = int(
+                payload.get("first_print_accepted") or 0
+            )
+        except (TypeError, ValueError):
+            self.first_print_accepted = 0
+        skips = payload.get("skips") or {}
+        if isinstance(skips, dict):
+            for reason, count in skips.items():
+                try:
+                    self.skips[str(reason)] += int(count)
+                except (TypeError, ValueError):
+                    continue
+        self._merge_persisted_counters(payload.get("stats") or {})
         self._restore_counters_from_summary()
         now = int(time.time() * 1000) if now_ms is None else now_ms
-        for raw in payload.get("positions", []):
+        for raw in raw_positions:
             try:
+                if not isinstance(raw, dict):
+                    continue
                 position = Position(**raw)
             except TypeError:
+                continue
+            try:
+                entry_ts_key = int(position.entry_ts)
+            except (TypeError, ValueError, OverflowError):
+                LOGGER.warning(
+                    "skipping persisted position %s with invalid entry_ts %r",
+                    position.mint,
+                    position.entry_ts,
+                )
+                continue
+            if (position.mint, entry_ts_key) in self.seen_trades:
+                # Crash between the durable trade append and the state.json
+                # replace: the closed trade already exists, so restoring the
+                # stale open position would resurrect a completed trade (or
+                # sell a live position twice).
+                LOGGER.warning(
+                    "dropping stale position %s at %s already closed in "
+                    "trades.jsonl",
+                    position.mint,
+                    position.entry_ts,
+                )
                 continue
             self.positions[position.mint] = position
             self.prints[position.mint].append(
@@ -574,14 +694,16 @@ class PersistenceMixin:
                     position.locked_marks_unvalidated_n,
                     position.locked_marks_n,
                 )
+            if self.config.mode == "live":
+                # Never write off a live position: the tokens are on chain.
+                # Entries stay blocked until the wallet is flat, whether or
+                # not the horizon already elapsed while the process was down.
+                self.live_blocked_reason = (
+                    self.live_blocked_reason or "resumed_open_position"
+                )
             if position.entry_ts + self.config.horizon_ms <= now:
                 if self.config.mode == "live":
-                    # Never write off a live position: the tokens are on chain.
-                    # ``run`` schedules the sell after intent recovery, and
-                    # entries stay blocked until the wallet is flat.
-                    self.live_blocked_reason = (
-                        self.live_blocked_reason or "resumed_open_position"
-                    )
+                    # ``run`` schedules the sell after intent recovery.
                     continue
                 # A restarted process cannot replay the missed window; close at
                 # the last known print, or write off if it is stale.
@@ -640,9 +762,12 @@ class PersistenceMixin:
         key = (trade["mint"], int(trade["entry_ts"]))
         if key in self.seen_trades:
             return
+        # Durable append before mutating in-memory state: a failed write must
+        # leave the position open for retry instead of marking the trade as
+        # already recorded when it never reached disk.
+        append_jsonl(self.trades_path, trade, durable=True)
         self.seen_trades.add(key)
         self.trades.append(trade)
-        append_jsonl(self.trades_path, trade, durable=True)
     def write_summary(self, *, force: bool = False) -> None:
         """Persist state and atomically replace summary.json with current config/stats."""
         now = time.monotonic()

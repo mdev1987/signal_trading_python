@@ -1109,7 +1109,15 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 position.locked_marks_unvalidated_n
             ),
         }
-        self._append_mark(position, exit_ts, exit_px, reason)
+        try:
+            self._append_mark(position, exit_ts, exit_px, reason)
+        except Exception as exc:  # noqa: BLE001 - mark log is audit only
+            LOGGER.warning(
+                "mark log append failed for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
         self.prints.pop(position.mint, None)
@@ -1161,12 +1169,20 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 deadline,
                 freshness_ms=self.config.freshness_ms,
             )
-            self._close(
-                position,
-                exit_px,
-                deadline,
-                "horizon" if exit_px is not None else "write_off",
-            )
+            try:
+                self._close(
+                    position,
+                    exit_px,
+                    deadline,
+                    "horizon" if exit_px is not None else "write_off",
+                )
+            except Exception as exc:  # noqa: BLE001 - retry on next tick
+                LOGGER.error(
+                    "paper close failed for %s: %s: %s; position kept for retry",
+                    position.mint,
+                    type(exc).__name__,
+                    exc,
+                )
     def expire_pending(self, now_ms: int) -> None:
         """Expire all pending candidates past their entry window."""
         for pending in list(self.pending.values()):
@@ -1405,8 +1421,22 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         interval = max(0.05, self.config.tick_ms / 1000.0)
         while not self._stop.is_set():
             now = int(time.time() * 1000)
-            self.expire_pending(now)
-            self.close_due(now)
+            try:
+                self.expire_pending(now)
+            except Exception as exc:  # noqa: BLE001 - tick loop must survive
+                LOGGER.error(
+                    "pending expiry failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+            try:
+                self.close_due(now)
+            except Exception as exc:  # noqa: BLE001 - tick loop must survive
+                LOGGER.error(
+                    "close tick failed: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
             mono = time.monotonic()
             if (
                 self.config.status_every_s > 0

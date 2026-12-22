@@ -16,9 +16,9 @@ from .shared import (
     asyncio,
     format_close_message,
     format_open_message,
-    json,
     time,
 )
+from .storage import read_jsonl
 
 
 class LiveExecutionMixin:
@@ -1233,18 +1233,10 @@ class LiveExecutionMixin:
         done: set[str] = set()
         if self.intents_path.exists():
             try:
-                lines = self.intents_path.read_text(
-                    encoding="utf-8"
-                ).splitlines()
+                rows = list(read_jsonl(self.intents_path))
             except OSError:
-                lines = []
-            for line in lines:
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
+                rows = []
+            for row in rows:
                 if row.get("event") in (
                     "ata_closed",
                     "ata_close_skipped",
@@ -1393,6 +1385,7 @@ class LiveExecutionMixin:
         exit_sign_ms: int | None = None,
         exit_broadcast_ms: int | None = None,
         exit_fill_ratio: float | None = None,
+        update_balance: bool = True,
     ) -> None:
         """Book one closed live trade with fees, rent, signatures and Telegram notification."""
         entry_value = float(position.entry_value_sol or position.notional_sol)
@@ -1481,9 +1474,10 @@ class LiveExecutionMixin:
             and not self.positions
         ):
             self.live_blocked_reason = None
-        if self._live_balance is not None:
+        if update_balance and self._live_balance is not None:
             # Rent is signed: a negative exit_rent is a refund, so subtracting
-            # it credits the wallet.
+            # it credits the wallet. Startup recovery skips this: the balance
+            # read before load_state already includes the recovered sale.
             self._live_balance += exit_net - float(exit_rent_sol or 0.0)
         self.persist_state()
         LOGGER.info(

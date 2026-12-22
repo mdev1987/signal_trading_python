@@ -2719,6 +2719,308 @@ class IntegrityTests(unittest.TestCase):
             self.assertIn("live_signer", str(raised.exception))
 
 
+    def test_append_trade_failure_keeps_position_for_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            config = LaneConfig(run_dir=run, record_filters=False)
+            lane = StreamMigrateLane(config, {})
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            position = lane.positions["MINT"]
+            with mock.patch(
+                "stream_lane.persistence.append_jsonl",
+                side_effect=OSError("disk full"),
+            ):
+                with self.assertRaises(OSError):
+                    lane._close(position, 2e-6, 1_060_100, "horizon")
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.trades, [])
+            self.assertNotIn(("MINT", 1_000_100), lane.seen_trades)
+            self.assertFalse((run / "trades.jsonl").exists())
+
+            lane._close(position, 2e-6, 1_060_100, "horizon")
+            self.assertNotIn("MINT", lane.positions)
+            self.assertEqual(len(lane.trades), 1)
+            self.assertEqual(
+                len(
+                    (run / "trades.jsonl")
+                    .read_text(encoding="utf-8")
+                    .splitlines()
+                ),
+                1,
+            )
+
+    def test_load_state_dedups_trade_rows_and_skips_corrupt_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            config = LaneConfig(run_dir=run, record_filters=False)
+            StreamMigrateLane(config, {}).persist_state()
+            trade = {
+                "mint": "MINT",
+                "entry_ts": 100,
+                "exit_ts": 200,
+                "pnl_sol": 1.0,
+                "return_pct": 1.0,
+            }
+            (run / "trades.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps(trade),
+                        json.dumps(trade),
+                        "[]",
+                        json.dumps({"mint": "MINT", "entry_ts": "bad"}),
+                        '{"torn"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            restored = StreamMigrateLane(config, {})
+            restored.load_state(now_ms=1_000)
+            self.assertEqual(len(restored.trades), 1)
+            self.assertEqual(restored.seen_trades, {("MINT", 100)})
+            self.assertAlmostEqual(restored.stats()["pnl_sol"], 1.0)
+
+    def test_stale_position_already_in_trades_is_not_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            config = LaneConfig(run_dir=run, record_filters=False)
+            lane = StreamMigrateLane(config, {})
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            lane.persist_state()
+            closed = {
+                "mint": "MINT",
+                "entry_ts": 1_000_100,
+                "exit_ts": 1_030_000,
+                "pnl_sol": 0.01,
+                "return_pct": 0.5,
+            }
+            (run / "trades.jsonl").write_text(
+                json.dumps(closed) + "\n", encoding="utf-8"
+            )
+            restored = StreamMigrateLane(config, {})
+            restored.load_state(now_ms=1_000_200)
+            self.assertEqual(restored.positions, {})
+            self.assertEqual(len(restored.trades), 1)
+
+    def test_corrupt_utf8_or_non_object_state_with_history_is_refused(self) -> None:
+        for raw in (b"\xff\xfe", b"[]"):
+            with self.subTest(raw=raw):
+                with tempfile.TemporaryDirectory() as tmp:
+                    run = Path(tmp)
+                    (run / "trades.jsonl").write_text(
+                        json.dumps({"mint": "MINT", "entry_ts": 1}) + "\n",
+                        encoding="utf-8",
+                    )
+                    (run / "state.json").write_bytes(raw)
+                    lane = StreamMigrateLane(
+                        LaneConfig(run_dir=run, record_filters=False), {}
+                    )
+                    with self.assertRaises(SystemExit) as raised:
+                        lane.load_state(now_ms=1_000_000)
+                    self.assertIn("unreadable", str(raised.exception))
+
+    def test_malformed_summary_without_state_is_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "summary.json").write_text("[]", encoding="utf-8")
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=run, record_filters=False), {}
+            )
+            with self.assertRaises(SystemExit) as raised:
+                lane.load_state(now_ms=1_000_000)
+            self.assertIn("state.json is missing", str(raised.exception))
+
+    def test_quote_counters_recover_from_state_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            config = LaneConfig(run_dir=run, record_filters=False)
+            lane = StreamMigrateLane(config, {})
+            lane.quote_ok["entry"] = 5
+            lane.quote_errors["roundtrip"] = 3
+            lane.persist_state()
+            (run / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "stats": {
+                            "quotes_ok": {"entry": 5, "exit": 7},
+                            "quotes_failed": {"roundtrip": 3, "exit": 2},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            restored = StreamMigrateLane(config, {})
+            restored.load_state(now_ms=1_000)
+            self.assertEqual(restored.quote_ok["entry"], 5)
+            self.assertEqual(restored.quote_ok["exit"], 7)
+            self.assertEqual(restored.quote_errors["roundtrip"], 3)
+            self.assertEqual(restored.quote_errors["exit"], 2)
+
+    def test_mark_log_failure_does_not_block_paper_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LaneConfig(
+                run_dir=Path(tmp), record_filters=False, mark_log=True
+            )
+            lane = StreamMigrateLane(config, {})
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1e-6)))
+            with mock.patch(
+                "stream_lane.quote_handling.append_jsonl",
+                side_effect=OSError("disk full"),
+            ) as failing:
+                lane.close_due(1_060_100)
+            self.assertTrue(failing.called)
+            self.assertNotIn("MINT", lane.positions)
+            self.assertEqual(len(lane.trades), 1)
+
+    def test_live_resume_before_horizon_keeps_entries_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            lane.handle_raw(json.dumps(migrate()))
+            lane._open(lane.pending["MINT"], 1_000_100, 1e-6)
+            restored = _live_lane(tmp)
+            restored.load_state(now_ms=1_000_200)
+            self.assertIn("MINT", restored.positions)
+            self.assertEqual(
+                restored.live_blocked_reason, "resumed_open_position"
+            )
+
+    def test_recovered_confirmed_exit_does_not_double_count_balance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            lane = _live_lane(tmp)
+            lane.handle_raw(json.dumps(migrate()))
+            lane._open(lane.pending["MINT"], 1_000_100, 1e-6)
+            restored = _live_lane(tmp)
+            restored._live_balance = 0.98
+            restored._live_starting_balance = 0.98
+            restored._started_at = 5_000_000
+            restored.load_state(now_ms=5_000_000)
+            with (run / "intents.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "event": "confirmed",
+                            "intent_id": "exit-1",
+                            "action": "exit",
+                            "mint": "MINT",
+                            "signature": "sig-exit",
+                            "price_sol": 2e-6,
+                            "value_sol": 0.03,
+                            "fee_sol": 0.0,
+                            "fee_known": True,
+                            "rent_sol": 0.0,
+                            "rent_known": True,
+                            "at": 1_000_200,
+                        }
+                    )
+                    + "\n"
+                )
+            restored.recover_live_intents()
+            self.assertEqual(restored.positions, {})
+            self.assertEqual(len(restored.trades), 1)
+            self.assertEqual(
+                restored.trades[0]["exit_signature"], "sig-exit"
+            )
+            self.assertAlmostEqual(restored._live_balance or 0.0, 0.98)
+            self.assertAlmostEqual(restored._ledger_balance(), 0.98)
+            self.assertIsNone(restored.live_blocked_reason)
+
+    def test_recovered_confirmed_entry_and_exit_without_state_position(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            lane = _live_lane(tmp)
+            lane.persist_state()
+            rows = [
+                {
+                    "event": "confirmed",
+                    "intent_id": "entry-1",
+                    "action": "entry",
+                    "mint": "MINT",
+                    "signature": "sig-entry",
+                    "price_sol": 1e-6,
+                    "value_sol": 0.02,
+                    "fee_sol": 0.0,
+                    "fee_known": True,
+                    "rent_sol": 0.0,
+                    "rent_known": True,
+                    "trigger_ts": 1_000_000,
+                    "liquidity_sol": 40.0,
+                    "pool": "pump-amm",
+                    "quote_mint": WSOL_MINT,
+                    "out_amount": 20_000_000,
+                    "at": 1_000_100,
+                },
+                {
+                    "event": "confirmed",
+                    "intent_id": "exit-1",
+                    "action": "exit",
+                    "mint": "MINT",
+                    "signature": "sig-exit",
+                    "price_sol": 2e-6,
+                    "value_sol": 0.03,
+                    "fee_sol": 0.0,
+                    "fee_known": True,
+                    "rent_sol": 0.0,
+                    "rent_known": True,
+                    "at": 1_000_200,
+                },
+            ]
+            (run / "intents.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows) + "\n",
+                encoding="utf-8",
+            )
+            restored = _live_lane(tmp)
+            restored._live_balance = 0.98
+            restored._live_starting_balance = 0.98
+            restored._started_at = 5_000_000
+            restored.load_state(now_ms=5_000_000)
+            restored.recover_live_intents()
+            self.assertEqual(restored.positions, {})
+            self.assertEqual(len(restored.trades), 1)
+            trade = restored.trades[0]
+            self.assertEqual(trade["entry_signature"], "sig-entry")
+            self.assertEqual(trade["exit_signature"], "sig-exit")
+            self.assertAlmostEqual(restored._live_balance or 0.0, 0.98)
+            self.assertIsNone(restored.live_blocked_reason)
+            # Running recovery again must not duplicate the recovered trade.
+            restored.recover_live_intents()
+            self.assertEqual(len(restored.trades), 1)
+
+    def test_recover_live_intents_read_failure_blocks_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            (Path(tmp) / "intents.jsonl").write_text("", encoding="utf-8")
+            with mock.patch(
+                "stream_lane.persistence.read_jsonl",
+                side_effect=OSError("disk full"),
+            ):
+                lane.recover_live_intents()
+            self.assertEqual(lane.live_blocked_reason, "intents_unreadable")
+
+    def test_wallet_mismatch_block_survives_restart_until_reconciled(self) -> None:
+        async def scenario(tmp: str) -> StreamMigrateLane:
+            lane = _live_lane(tmp)
+            lane.live_blocked_reason = "wallet_mismatch"
+            lane.persist_state()
+            restored = _live_lane(tmp)
+            restored.load_state(now_ms=1_000_200)
+            self.assertEqual(restored.live_blocked_reason, "wallet_mismatch")
+            self.assertTrue(restored.wallet_mismatch)
+            restored.live = _FakeLiveExecutor(balance=1.0)  # type: ignore[assignment]
+            restored._live_starting_balance = 1.0
+            restored._started_at = 0
+            await restored._reconcile_wallet()
+            self.assertFalse(restored.wallet_mismatch)
+            self.assertIsNone(restored.live_blocked_reason)
+            return restored
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+
 class LiveRaceTests(unittest.TestCase):
     """A confirmed live buy must be booked even if expiry races it."""
 
