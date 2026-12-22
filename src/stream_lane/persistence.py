@@ -1,0 +1,678 @@
+"""Persistence, locking, resume recovery and summary writing."""
+
+from __future__ import annotations
+
+from .shared import *  # noqa: F403
+
+
+class PersistenceMixin:
+    """Persistence, locking, resume recovery and summary writing."""
+
+    @property
+    def state_path(self) -> Path:
+        """Return the path to state.json."""
+        return self.config.run_dir / "state.json"
+    @property
+    def trades_path(self) -> Path:
+        """Return the path to trades.jsonl."""
+        return self.config.run_dir / "trades.jsonl"
+    @property
+    def summary_path(self) -> Path:
+        """Return the path to summary.json."""
+        return self.config.run_dir / "summary.json"
+    @property
+    def quotes_path(self) -> Path:
+        """Return the path to quotes.jsonl."""
+        return self.config.run_dir / "quotes.jsonl"
+    @property
+    def marks_path(self) -> Path:
+        """Return the path to marks.jsonl."""
+        return self.config.run_dir / "marks.jsonl"
+    @property
+    def intents_path(self) -> Path:
+        """Return the path to the live intents.jsonl journal."""
+        return self.config.run_dir / "intents.jsonl"
+    def acquire_instance_lock(self) -> None:
+        """Refuse a second lane process on the same run directory.
+
+        Paper mode previously skipped this, so two paper processes could append
+        to one ``trades.jsonl`` and overwrite each other's ``state.json``. Both
+        modes now take the lock before any state is read or written.
+        """
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        path = self.config.run_dir / "lane.lock"
+        handle = path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise SystemExit(f"another lane holds {path}") from exc
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+        self._lock_handle = handle
+    def release_instance_lock(self) -> None:
+        """Release the run-directory process lock if held."""
+        handle = self._lock_handle
+        if handle is None:
+            return
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+        self._lock_handle = None
+    def _append_intent(self, row: dict[str, Any]) -> None:
+        """Append one live intent transition; called before broadcast."""
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        with self.intents_path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(row) + "\n")
+    def _intent_key(self, row: dict[str, Any]) -> str:
+        """Return the stable deduplication key for a live intent row."""
+        return str(
+            row.get("intent_id")
+            or row.get("request_id")
+            or row.get("signature")
+            or f"{row.get('mint')}:{row.get('prepared_at')}"
+        )
+    def recover_live_intents(self) -> None:
+        """Reconcile the intent journal before any new entry.
+
+        A ``broadcast`` or ``unknown`` intent with no terminal row cannot be
+        retried safely: the transaction may already be on chain. A
+        ``confirmed`` exit means the position was sold even if the process died
+        before appending the trade, so it is recorded here. Entries stay blocked
+        until an operator resolves any remaining unknown.
+        """
+        if not self.intents_path.exists():
+            return
+        latest: dict[str, str] = {}
+        confirmed_exits: dict[str, dict[str, Any]] = {}
+        confirmed_entries: dict[str, dict[str, Any]] = {}
+        try:
+            lines = self.intents_path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            self.live_blocked_reason = "intents_unreadable"
+            LOGGER.error("live intents unreadable: %s", exc)
+            return
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            key = self._intent_key(row)
+            latest[key] = str(row.get("event") or "")
+            if (
+                row.get("event") == "confirmed"
+                and row.get("action") == "exit"
+                and row.get("mint")
+            ):
+                confirmed_exits[str(row["mint"])] = row
+            elif (
+                row.get("event") == "confirmed"
+                and row.get("action") == "entry"
+                and row.get("mint")
+            ):
+                confirmed_entries[str(row["mint"])] = row
+        for mint, row in confirmed_exits.items():
+            position = self.positions.get(mint)
+            if position is None:
+                continue
+            exit_at = int(row.get("at") or 0)
+            if exit_at and exit_at < position.entry_ts:
+                # An older exit for the same mint must not close a newer entry.
+                continue
+            value_sol = float(row.get("value_sol") or 0.0)
+            if value_sol <= 0:
+                continue
+            self._record_live_trade(
+                position,
+                exit_px=float(row.get("price_sol") or 0.0) or position.last_px,
+                exit_value_sol=value_sol,
+                exit_signature=row.get("signature"),
+                exit_ts=exit_at or int(time.time() * 1000),
+                reason="resume_confirmed",
+                exit_fee_sol=float(row.get("fee_sol") or 0.0),
+                exit_fee_known=bool(row.get("fee_known")),
+                exit_rent_sol=float(row.get("rent_sol") or 0.0),
+                exit_rent_known=bool(row.get("rent_known")),
+            )
+        for mint, row in confirmed_entries.items():
+            if mint in self.positions:
+                continue
+            exit_row = confirmed_exits.get(mint)
+            if exit_row is not None and int(
+                exit_row.get("at") or 0
+            ) >= int(row.get("at") or 0):
+                continue
+            signature = row.get("signature")
+            if any(
+                trade.get("entry_signature") == signature
+                for trade in self.trades
+            ):
+                continue
+            value_sol = float(row.get("value_sol") or 0.0)
+            price_sol = float(row.get("price_sol") or 0.0)
+            if value_sol <= 0 or price_sol <= 0:
+                continue
+            at = int(row.get("at") or time.time() * 1000)
+            trigger_ts = int(row.get("trigger_ts") or at)
+            self.positions[mint] = Position(
+                mint=mint,
+                trigger_ts=trigger_ts,
+                entry_ts=at,
+                entry_px=price_sol,
+                notional_sol=value_sol,
+                liquidity_sol=float(row.get("liquidity_sol") or 0.0),
+                pool=str(row.get("pool") or ""),
+                mcap_sol=(
+                    float(row["mcap_sol"])
+                    if row.get("mcap_sol") is not None
+                    else None
+                ),
+                delay_ms=at - trigger_ts,
+                last_px=price_sol,
+                last_ts=at,
+                quote_mint=str(row.get("quote_mint") or ""),
+                entry_out_amount=(
+                    int(row["out_amount"]) if row.get("out_amount") else None
+                ),
+                live=True,
+                signal_ts=trigger_ts,
+                signal_px=price_sol,
+                entry_value_sol=value_sol,
+                entry_signature=signature,
+                entry_fee_sol=float(row.get("fee_sol") or 0.0),
+                entry_fee_known=bool(row.get("fee_known")),
+                entry_rent_sol=float(row.get("rent_sol") or 0.0),
+                entry_rent_known=bool(row.get("rent_known")),
+                entry_sign_ms=row.get("sign_ms"),
+                entry_broadcast_ms=row.get("broadcast_ms"),
+                entry_fill_ratio=row.get("fill_ratio"),
+            )
+            self.prints[mint].append((at, price_sol))
+            self.live_blocked_reason = (
+                self.live_blocked_reason or "resumed_open_position"
+            )
+            LOGGER.warning(
+                "recovered confirmed live entry for %s; it will be sold", mint
+            )
+        unresolved = sorted(
+            key for key, event in latest.items() if event in ("broadcast", "unknown")
+        )
+        if unresolved:
+            self.live_blocked_reason = "unresolved_broadcast"
+            LOGGER.error(
+                "live entries blocked: %d unresolved broadcast intent(s): %s",
+                len(unresolved),
+                ", ".join(unresolved[:3]),
+            )
+    def strategy_config(self) -> dict[str, Any]:
+        """The subset of settings that defines the experiment.
+
+        Built from :data:`STRATEGY_KEYS` (plus :data:`LIVE_STRATEGY_KEYS` in
+        live mode) so the list of frozen fields and the payload cannot drift
+        apart. ``allowed_pools`` is normalised because a frozenset is not
+        JSON-serialisable.
+        """
+        keys = STRATEGY_KEYS
+        if self.config.mode == "live":
+            keys += LIVE_STRATEGY_KEYS
+        config: dict[str, Any] = {}
+        for key in keys:
+            value = getattr(self.config, key)
+            if key == "allowed_pools":
+                value = sorted(value)
+            config[key] = value
+        if self.config.mode == "live":
+            config.update(self._live_environment_fingerprint())
+        return config
+    def _live_environment_fingerprint(self) -> dict[str, Any]:
+        """Execution-provider and wallet identity that is not a CLI field.
+
+        These come from ``.env``. A resume with a different signer would let an
+        old position and intent journal be claimed by another wallet, so they
+        belong to the run identity. The private key is never included.
+        """
+        config = getattr(self, "live_config", None)
+        if config is None:
+            return {}
+        signer: str | None = None
+        if self.live is not None:
+            try:
+                signer = getattr(self.live, "public_key", None)
+            except LiveExecutionError:
+                # The executor validates the key at startup; an unusable key is
+                # recorded as unknown and the startup check will fail.
+                signer = None
+        return {
+            "live_base_url": config.base_url,
+            "live_allowlist": sorted(config.allowlist),
+            "live_timeout_s": config.timeout_s,
+            "live_retries": config.retries,
+            "live_signer": signer,
+            # Resolved fees, not the raw CLI defaults. The executor may take
+            # them from the environment when the flag is omitted, so a resume
+            # with a different effective fee is a different configuration.
+            "live_priority_fee_lamports": int(config.priority_fee_lamports or 0),
+            "live_jito_tip_lamports": int(config.jito_tip_lamports or 0),
+            # The RPC URL often carries an API key, so fingerprint a digest
+            # instead of writing the secret into state.json. A changed endpoint
+            # still fails the resume check.
+            "live_rpc_url_sha256": _sha256(config.rpc_url),
+        }
+    def _check_strategy(self, payload: dict[str, Any]) -> None:
+        """Refuse to resume a sample produced by a different strategy.
+
+        ``state.json`` records the strategy used for the trades already in the
+        directory. Without this check, restarting with a different threshold,
+        horizon, fee, pool set or quote configuration silently mixes two
+        experiments. A pre-fingerprint file is refused when the run has
+        history; it may only be resumed with ``--allow-legacy-state`` after the
+        stored config has been audited.
+        """
+        stored_payload = payload.get("strategy")
+        legacy = not isinstance(stored_payload, dict) or not stored_payload
+        stored = stored_payload if isinstance(stored_payload, dict) else {}
+        if legacy:
+            stored = payload.get("config") or {}
+            has_history = bool(self.trades) or bool(payload.get("positions"))
+            if has_history and not self.config.allow_legacy_state:
+                raise SystemExit(
+                    "state.json has no strategy fingerprint but the run has "
+                    "history; audit the stored config and resume with "
+                    "--allow-legacy-state, or start a new --run-dir"
+                )
+        current = self.strategy_config()
+        differences = [
+            f"{key}: stored {stored[key]!r} != started {current[key]!r}"
+            for key, value in current.items()
+            if key in stored and stored[key] != value
+        ]
+        if differences:
+            raise SystemExit(
+                "state.json was produced by a different strategy; use a new "
+                "--run-dir for a changed experiment:\n  "
+                + "\n  ".join(differences)
+            )
+        missing = [key for key in current if key not in stored]
+        if missing and stored:
+            if self.config.mode == "live" and not self.config.allow_legacy_state:
+                # A live state must have a complete fingerprint: an unverified
+                # fee, tip or reconciliation setting is not safe to resume.
+                raise SystemExit(
+                    "live state.json predates the strategy fingerprint; "
+                    "audit the stored config and resume with "
+                    "--allow-legacy-state, or start a new --run-dir:\n  "
+                    + "\n  ".join(missing)
+                )
+            LOGGER.warning(
+                "state.json predates the strategy fingerprint; not verified: %s",
+                ", ".join(missing),
+            )
+    def _has_run_history(self, payload: dict[str, Any] | None = None) -> bool:
+        """True when the run directory already contains sample artifacts.
+
+        Used before a missing or unreadable ``state.json`` is allowed to start
+        fresh. If any of these exist, a new fingerprint must not be written
+        over the history: the operator restores the state or starts a new run
+        directory.
+        """
+        if self.trades:
+            return True
+        if payload and payload.get("positions"):
+            return True
+        # ``quotes.jsonl`` is an operational audit of quote attempts, not a
+        # sample artifact: its counters are restored from the file itself and
+        # it cannot make trades belong to a different strategy. Trades, live
+        # intents and recorded filter decisions can.
+        for path in (
+            self.trades_path,
+            self.intents_path,
+            self.config.run_dir / "filters.jsonl",
+        ):
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+        if self.summary_path.exists():
+            try:
+                summary = json.loads(
+                    self.summary_path.read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError):
+                return True
+            stats = summary.get("stats") or {}
+            try:
+                if int(stats.get("closed") or 0) > 0:
+                    return True
+                if int(stats.get("open") or 0) > 0:
+                    return True
+                if int(stats.get("pending") or 0) > 0:
+                    return True
+                # A run that observed candidates but never closed a trade is
+                # still research history: its gate counters and skip counts
+                # belong to a specific strategy.
+                if int(stats.get("first_print_accepted") or 0) > 0:
+                    return True
+                if int(stats.get("migrations_seen") or 0) > 0:
+                    return True
+                if any(
+                    int(count or 0) > 0
+                    for count in (stats.get("skips") or {}).values()
+                ):
+                    return True
+                if float(stats.get("filter_credits_spent") or 0) > 0:
+                    return True
+                if int(stats.get("cabalspy_calls") or 0) > 0:
+                    return True
+                for key in ("quotes_ok", "quotes_failed"):
+                    if any(
+                        int(count or 0) > 0
+                        for count in (stats.get(key) or {}).values()
+                    ):
+                        return True
+            except (TypeError, ValueError):
+                return True
+        return False
+    def _restore_counters_from_summary(self) -> None:
+        """Recover cumulative gate counters from ``summary.json``.
+
+        ``state.json`` is written on lifecycle events and every summary tick,
+        so the two can disagree after a hard kill. Both counters only grow, so
+        the larger value is the safe one.
+        """
+        if not self.summary_path.exists():
+            return
+        try:
+            summary = json.loads(self.summary_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        stats = summary.get("stats") or {}
+        accepted = stats.get("first_print_accepted")
+        try:
+            if accepted is not None:
+                self.first_print_accepted = max(
+                    self.first_print_accepted, int(accepted)
+                )
+        except (TypeError, ValueError):
+            pass
+        for reason, count in (stats.get("skips") or {}).items():
+            try:
+                value = int(count)
+            except (TypeError, ValueError):
+                continue
+            key = str(reason)
+            if value > self.skips.get(key, 0):
+                self.skips[key] = value
+    def load_state(self, now_ms: int | None = None) -> None:
+        """Load trades, quote counters and persisted state, restoring live/paper positions."""
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        if self.trades_path.exists():
+            with self.trades_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        trade = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    self.trades.append(trade)
+                    self.seen_trades.add(
+                        (trade.get("mint", ""), int(trade.get("entry_ts", 0)))
+                    )
+        if self.quotes_path.exists():
+            with self.quotes_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    kind = row.get("kind")
+                    if kind not in ("entry", "roundtrip", "exit"):
+                        continue
+                    if row.get("ok"):
+                        self.quote_ok[kind] += 1
+                    else:
+                        self.quote_errors[kind] += 1
+        if not self.state_path.exists():
+            if self._has_run_history():
+                raise SystemExit(
+                    "history exists in this run directory but state.json is "
+                    "missing; restore the state file or start a new --run-dir"
+                )
+            return
+        try:
+            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if self._has_run_history():
+                raise SystemExit(
+                    "history exists in this run directory but state.json is "
+                    f"unreadable ({exc}); restore it or start a new --run-dir"
+                ) from exc
+            LOGGER.warning("state.json unreadable, starting fresh: %s", exc)
+            return
+        state_mode = str(payload.get("mode") or "paper")
+        if state_mode != self.config.mode:
+            raise SystemExit(
+                f"state.json is {state_mode} mode; refusing to load it in "
+                f"{self.config.mode} mode"
+            )
+        self._check_strategy(payload)
+        self.first_print_accepted = int(
+            payload.get("first_print_accepted") or 0
+        )
+        for reason, count in (payload.get("skips") or {}).items():
+            try:
+                self.skips[str(reason)] += int(count)
+            except (TypeError, ValueError):
+                continue
+        self._restore_counters_from_summary()
+        now = int(time.time() * 1000) if now_ms is None else now_ms
+        for raw in payload.get("positions", []):
+            try:
+                position = Position(**raw)
+            except TypeError:
+                continue
+            self.positions[position.mint] = position
+            self.prints[position.mint].append(
+                (position.last_ts, position.last_px)
+            )
+            # Sanitize every restored pool-locked timestamp, not only a
+            # missing ``locked_last_*`` pair. Older code could persist marks
+            # from before entry or after the holding deadline.
+            deadline = position.entry_ts + self.config.horizon_ms
+
+            def valid_locked_mark(ts: object, px: object) -> bool:
+                """Validate one persisted pool-locked mark against the holding window."""
+                if ts is None or px is None:
+                    return False
+                try:
+                    ts_int = int(ts)
+                    px_float = float(px)
+                except (TypeError, ValueError, OverflowError):
+                    return False
+                return (
+                    position.entry_ts <= ts_int <= deadline
+                    and math.isfinite(px_float)
+                    and px_float > 0.0
+                )
+
+            last_valid = valid_locked_mark(
+                position.locked_last_ts, position.locked_last_px
+            )
+            min_valid = valid_locked_mark(
+                position.locked_mark_min_ts, position.locked_mark_min_px
+            )
+            max_valid = valid_locked_mark(
+                position.locked_mark_max_ts, position.locked_mark_max_px
+            )
+            if not min_valid:
+                position.locked_mark_min_px = None
+                position.locked_mark_min_ts = None
+            if not max_valid:
+                position.locked_mark_max_px = None
+                position.locked_mark_max_ts = None
+            if not last_valid:
+                position.locked_last_px = None
+                position.locked_last_ts = None
+
+            candidates: list[tuple[int, float]] = []
+            for is_valid, ts, px in (
+                (last_valid, position.locked_last_ts, position.locked_last_px),
+                (min_valid, position.locked_mark_min_ts, position.locked_mark_min_px),
+                (max_valid, position.locked_mark_max_ts, position.locked_mark_max_px),
+            ):
+                if is_valid:
+                    candidates.append((int(ts), float(px)))  # type: ignore[arg-type]
+            if candidates:
+                locked_ts, locked_px = max(candidates)
+                self.locked_prints[position.mint].append(
+                    (locked_ts, locked_px)
+                )
+                position.locked_last_ts = locked_ts
+                position.locked_last_px = locked_px
+
+            # A state written before the validation flag existed cannot prove
+            # its historical count was timestamp-clean. Preserve the count as
+            # legacy/unvalidated instead of presenting it as validated.
+            if "locked_marks_timestamp_valid" not in raw:
+                position.locked_marks_timestamp_valid = False
+                position.locked_marks_unvalidated_n = max(
+                    position.locked_marks_unvalidated_n,
+                    position.locked_marks_n,
+                )
+            elif position.locked_marks_timestamp_valid:
+                fully_valid = last_valid and min_valid and max_valid
+                if not fully_valid and position.locked_marks_n > 0:
+                    position.locked_marks_timestamp_valid = False
+                    position.locked_marks_unvalidated_n = max(
+                        position.locked_marks_unvalidated_n,
+                        position.locked_marks_n,
+                    )
+                else:
+                    position.locked_marks_unvalidated_n = 0
+            else:
+                position.locked_marks_unvalidated_n = max(
+                    position.locked_marks_unvalidated_n,
+                    position.locked_marks_n,
+                )
+            if position.entry_ts + self.config.horizon_ms <= now:
+                if self.config.mode == "live":
+                    # Never write off a live position: the tokens are on chain.
+                    # ``run`` schedules the sell after intent recovery, and
+                    # entries stay blocked until the wallet is flat.
+                    self.live_blocked_reason = (
+                        self.live_blocked_reason or "resumed_open_position"
+                    )
+                    continue
+                # A restarted process cannot replay the missed window; close at
+                # the last known print, or write off if it is stale.
+                deadline = position.entry_ts + self.config.horizon_ms
+                exit_px = pick_exit_price(
+                    self.prints[position.mint],
+                    deadline,
+                    freshness_ms=self.config.freshness_ms,
+                )
+                self._close(position, exit_px, deadline, "resume_expired")
+        LOGGER.info(
+            "resumed   %d open positions, %d closed trades, balance %.4f SOL",
+            len(self.positions),
+            len(self.trades),
+            self.balance_sol(),
+        )
+    def persist_state(self) -> None:
+        """Atomically persist state.json including positions and counters."""
+        payload = {
+            "version": 1,
+            "mode": self.config.mode,
+            "updated_at": int(time.time() * 1000),
+            "live_blocked_reason": self.live_blocked_reason,
+            "strategy": self.strategy_config(),
+            "first_print_accepted": self.first_print_accepted,
+            "skips": dict(self.skips),
+            "config": {
+                "min_liquidity_sol": self.config.min_liquidity_sol,
+                "allowed_pools": sorted(self.config.allowed_pools),
+                "horizon_ms": self.config.horizon_ms,
+                "tick_ms": self.config.tick_ms,
+                "freshness_ms": self.config.freshness_ms,
+                "entry_window_ms": self.config.entry_window_ms,
+                "entry_deadline_ms": self.config.entry_deadline_ms,
+                "min_notional_sol": self.config.min_notional_sol,
+                "min_first_print_sol": self.config.min_first_print_sol,
+                "max_first_print_sol": self.config.max_first_print_sol,
+                "notional_sol": self.config.notional_sol,
+                "fee": self.config.fee,
+            },
+            "positions": [asdict(p) for p in self.positions.values()],
+            "stats": self.stats(),
+        }
+        tmp = self.state_path.with_suffix(".json.tmp")
+        tmp.write_text(_dumps(payload), encoding="utf-8")
+        tmp.replace(self.state_path)
+    def _append_trade(self, trade: dict[str, Any]) -> None:
+        """Append one closed trade once, deduplicated by (mint, entry_ts)."""
+        key = (trade["mint"], int(trade["entry_ts"]))
+        if key in self.seen_trades:
+            return
+        self.seen_trades.add(key)
+        self.trades.append(trade)
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        with self.trades_path.open("a", encoding="utf-8") as handle:
+            handle.write(_dumps(trade) + "\n")
+    def write_summary(self, *, force: bool = False) -> None:
+        """Persist state and atomically replace summary.json with current config/stats."""
+        now = time.monotonic()
+        if not force and now - self._last_summary < 15.0:
+            return
+        self._last_summary = now
+        # Persist on every summary tick, not only while a position is open.
+        # The gate counters live in state.json, and a flat run that only updated
+        # summary.json would lose them on the next restart.
+        self.persist_state()
+        payload = {
+            "rule": "scanner_pumpfun_amm_migrate_liquidity_v1",
+            "mode": self.config.mode,
+            "config": {
+                "min_liquidity_sol": self.config.min_liquidity_sol,
+                "allowed_pools": sorted(self.config.allowed_pools),
+                "horizon_ms": self.config.horizon_ms,
+                "freshness_ms": self.config.freshness_ms,
+                "entry_window_ms": self.config.entry_window_ms,
+                "entry_deadline_ms": self.config.entry_deadline_ms,
+                "min_notional_sol": self.config.min_notional_sol,
+                "min_first_print_sol": self.config.min_first_print_sol,
+                "max_first_print_sol": self.config.max_first_print_sol,
+                "notional_sol": self.config.notional_sol,
+                "starting_sol": self.config.starting_sol,
+                "fee": self.config.fee,
+                "record_filters": self.config.record_filters,
+                "cabalspy_sample": self.config.cabalspy_sample,
+                "quote_checks": self.config.quote_checks,
+                "entry_quote_required": self.config.entry_quote_required,
+                "max_entry_price_impact_pct": (
+                    self.config.max_entry_price_impact_pct
+                ),
+                "max_entry_price_gap": self.config.max_entry_price_gap,
+                "quote_slippage_bps": self.config.quote_slippage_bps,
+                "quote_max_slippage_bps": self.config.quote_max_slippage_bps,
+                "quote_timeout_s": self.config.quote_timeout_s,
+                "live_max_notional_sol": self.config.live_max_notional_sol,
+                "live_min_sol_reserve": self.config.live_min_sol_reserve,
+                "live_max_daily_loss_sol": self.config.live_max_daily_loss_sol,
+                "live_slippage_bps": self.config.live_slippage_bps,
+                "live_max_slippage_bps": self.config.live_max_slippage_bps,
+                "live_max_fee_sol": self.config.live_max_fee_sol,
+            },
+            "stats": self.stats(),
+            "updated_at": int(time.time() * 1000),
+        }
+        # Atomic replace: the monitor may read summary.json at any moment and
+        # must never see a truncated half-written file.
+        tmp = self.summary_path.with_suffix(".json.tmp")
+        tmp.write_text(_dumps(payload), encoding="utf-8")
+        os.replace(tmp, self.summary_path)
