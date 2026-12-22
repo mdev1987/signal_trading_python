@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .shared import *  # noqa: F403
+from .storage import append_jsonl
 
 
 class QuoteHandlingMixin:
@@ -15,9 +16,7 @@ class QuoteHandlingMixin:
         task.add_done_callback(self.quote_tasks.discard)
     def _append_quote(self, row: dict[str, Any]) -> None:
         """Append one compact quote audit row to quotes.jsonl."""
-        self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        with self.quotes_path.open("a", encoding="utf-8") as handle:
-            handle.write(_dumps(row) + "\n")
+        append_jsonl(self.quotes_path, row)
     def _append_mark(
         self,
         position: Position,
@@ -73,9 +72,7 @@ class QuoteHandlingMixin:
                 position.locked_marks_unvalidated_n
             ),
         }
-        self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        with self.marks_path.open("a", encoding="utf-8") as handle:
-            handle.write(_dumps(row) + "\n")
+        append_jsonl(self.marks_path, row)
     def _capture_direct_snapshot(self, event: dict[str, Any]) -> None:
         """Keep the latest direct pool state for a candidate mint.
 

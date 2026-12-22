@@ -14,6 +14,7 @@ import httpx
 from .constants import LOGGER
 from .helpers import _dumps, _result, _sampled_out, route_plan_summary, to_float
 from .models import LaneConfig
+from .storage import append_jsonl
 
 class FilterRecorder:
     """PIT snapshot of RugCheck, Helius and CabalSpy for one migration.
@@ -93,9 +94,7 @@ class FilterRecorder:
 
     def _append(self, row: dict[str, Any]) -> None:
         """Append one compact JSON row to filters.jsonl."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(_dumps(row) + "\n")
+        append_jsonl(self.path, row)
 
     async def _rugcheck(self, mint: str) -> dict[str, Any]:
         """Fetch and normalize a RugCheck token report."""

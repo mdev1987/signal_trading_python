@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .shared import *  # noqa: F403
+from .storage import append_jsonl, atomic_write_json
 
 
 class PersistenceMixin:
@@ -63,9 +64,7 @@ class PersistenceMixin:
         self._lock_handle = None
     def _append_intent(self, row: dict[str, Any]) -> None:
         """Append one live intent transition; called before broadcast."""
-        self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        with self.intents_path.open("a", encoding="utf-8") as handle:
-            handle.write(_dumps(row) + "\n")
+        append_jsonl(self.intents_path, row, durable=True)
     def _intent_key(self, row: dict[str, Any]) -> str:
         """Return the stable deduplication key for a live intent row."""
         return str(
@@ -612,9 +611,7 @@ class PersistenceMixin:
             "positions": [asdict(p) for p in self.positions.values()],
             "stats": self.stats(),
         }
-        tmp = self.state_path.with_suffix(".json.tmp")
-        tmp.write_text(_dumps(payload), encoding="utf-8")
-        tmp.replace(self.state_path)
+        atomic_write_json(self.state_path, payload)
         metrics = getattr(self, "metrics", None)
         if metrics is not None:
             metrics.observe(
@@ -628,9 +625,7 @@ class PersistenceMixin:
             return
         self.seen_trades.add(key)
         self.trades.append(trade)
-        self.config.run_dir.mkdir(parents=True, exist_ok=True)
-        with self.trades_path.open("a", encoding="utf-8") as handle:
-            handle.write(_dumps(trade) + "\n")
+        append_jsonl(self.trades_path, trade, durable=True)
     def write_summary(self, *, force: bool = False) -> None:
         """Persist state and atomically replace summary.json with current config/stats."""
         now = time.monotonic()
@@ -680,6 +675,4 @@ class PersistenceMixin:
         }
         # Atomic replace: the monitor may read summary.json at any moment and
         # must never see a truncated half-written file.
-        tmp = self.summary_path.with_suffix(".json.tmp")
-        tmp.write_text(_dumps(payload), encoding="utf-8")
-        os.replace(tmp, self.summary_path)
+        atomic_write_json(self.summary_path, payload)
