@@ -10,12 +10,14 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from paper_bot.models import FillQuote, WSOL_MINT
 from stream_lane.engine import StreamMigrateLane
 from stream_lane.models import LaneConfig
 from stream_lane.replay import (
+    _reference_pick_exit_price,
     compare_replays,
     frozen_v8_printcap10_config,
     iter_archive_events,
@@ -369,10 +371,19 @@ class ReplayEquivalenceTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            stats: dict[str, int] = {}
+            stats: dict[str, Any] = {}
             events = list(iter_archive_events([path], stats=stats))
         self.assertEqual(len(events), 2)
-        self.assertEqual(stats, {"lines": 4, "parse_errors": 1, "non_objects": 1})
+        self.assertEqual(
+            stats,
+            {
+                "lines": 4,
+                "parse_errors": 1,
+                "non_objects": 1,
+                "events": 2,
+                "scan_complete": True,
+            },
+        )
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -385,19 +396,62 @@ class ReplayEquivalenceTests(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = main([str(FIXTURE_PATH), "--json", "--max-events", "5"])
+            code = main([str(FIXTURE_PATH), "--json"])
         self.assertEqual(code, 0)
         payload = json.loads(out.getvalue())
         self.assertTrue(payload["validation_passed"])
         self.assertTrue(payload["strategy_equivalent"])
         self.assertTrue(payload["archive_integrity"]["clean"])
+        self.assertTrue(payload["archive_integrity"]["complete"])
+        self.assertTrue(payload["archive_integrity"]["scan_complete"])
+        self.assertFalse(payload["archive_integrity"]["partial"])
         self.assertTrue(payload["archive_integrity"]["acceptable"])
         self.assertFalse(payload["archive_integrity"]["allow_dirty"])
         self.assertEqual(payload["archive_integrity"]["parse_errors"], 0)
         self.assertEqual(payload["archive_integrity"]["non_objects"], 0)
+        self.assertEqual(payload["archive_integrity"]["max_events"], 0)
+        self.assertEqual(payload["replayed_events"], len(_fixture_events()))
+        self.assertEqual(payload["mismatches"], [])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main([str(FIXTURE_PATH), "--json", "--max-events", "5"])
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["validation_passed"])
+        self.assertTrue(payload["strategy_equivalent"])
+        self.assertTrue(payload["archive_integrity"]["clean"])
+        self.assertFalse(payload["archive_integrity"]["complete"])
+        self.assertFalse(payload["archive_integrity"]["scan_complete"])
+        self.assertTrue(payload["archive_integrity"]["partial"])
+        self.assertFalse(payload["archive_integrity"]["acceptable"])
+        self.assertEqual(payload["archive_integrity"]["max_events"], 5)
+        self.assertEqual(payload["archive_integrity"]["events"], 5)
+        self.assertEqual(payload["input"]["lines"], 5)
         self.assertEqual(payload["lane"]["messages_seen"], 5)
         self.assertEqual(payload["reference"]["messages_seen"], 5)
+        self.assertEqual(payload["replayed_events"], 5)
         self.assertEqual(payload["mismatches"], [])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(
+                [
+                    str(FIXTURE_PATH),
+                    "--json",
+                    "--max-events",
+                    "5",
+                    "--allow-partial",
+                ]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["validation_passed"])
+        self.assertTrue(payload["strategy_equivalent"])
+        self.assertFalse(payload["archive_integrity"]["complete"])
+        self.assertTrue(payload["archive_integrity"]["partial"])
+        self.assertTrue(payload["archive_integrity"]["allow_partial"])
+        self.assertTrue(payload["archive_integrity"]["acceptable"])
 
     def test_cli_rejects_dirty_archive_unless_allow_dirty(self) -> None:
         fixture_lines = [
@@ -435,6 +489,8 @@ class ReplayEquivalenceTests(unittest.TestCase):
             self.assertTrue(payload["strategy_equivalent"])
             self.assertFalse(payload["validation_passed"])
             self.assertFalse(payload["archive_integrity"]["clean"])
+            self.assertTrue(payload["archive_integrity"]["complete"])
+            self.assertFalse(payload["archive_integrity"]["partial"])
             self.assertFalse(payload["archive_integrity"]["acceptable"])
             self.assertEqual(payload["archive_integrity"]["parse_errors"], 1)
             self.assertEqual(payload["archive_integrity"]["non_objects"], 0)
@@ -447,9 +503,10 @@ class ReplayEquivalenceTests(unittest.TestCase):
             self.assertTrue(payload["strategy_equivalent"])
             self.assertTrue(payload["validation_passed"])
             self.assertFalse(payload["archive_integrity"]["clean"])
+            self.assertTrue(payload["archive_integrity"]["dirty"])
             self.assertTrue(payload["archive_integrity"]["allow_dirty"])
             self.assertTrue(payload["archive_integrity"]["acceptable"])
-            self.assertTrue(payload["archive_integrity"]["partial"])
+            self.assertFalse(payload["archive_integrity"]["partial"])
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -468,8 +525,317 @@ class ReplayEquivalenceTests(unittest.TestCase):
             self.assertEqual(code, 0)
             output = out.getvalue()
             self.assertIn("archive integrity: DIRTY", output)
-            self.assertIn("partial archive", output)
-            self.assertIn("replay validation: PASS (partial archive)", output)
+            self.assertIn("dirty archive accepted", output)
+            self.assertIn("replay validation: PASS (dirty archive accepted)", output)
+
+    def test_bounded_replay_does_not_validate_unread_dirty_lines(self) -> None:
+        fixture_lines = [
+            line
+            for line in FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dirty_after_limit.jsonl"
+            path.write_text(
+                "\n".join(fixture_lines[:5] + ["{torn json"])
+                + "\n"
+                + "\n".join(fixture_lines[5:])
+                + "\n",
+                encoding="utf-8",
+            )
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(path), "--max-events", "5", "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["strategy_equivalent"])
+            self.assertFalse(payload["validation_passed"])
+            self.assertFalse(payload["archive_integrity"]["complete"])
+            self.assertFalse(payload["archive_integrity"]["scan_complete"])
+            self.assertTrue(payload["archive_integrity"]["partial"])
+            self.assertEqual(payload["archive_integrity"]["status"], "PARTIAL")
+            self.assertEqual(payload["archive_integrity"]["parse_errors"], 0)
+            self.assertEqual(payload["archive_integrity"]["lines"], 5)
+            self.assertEqual(payload["archive_integrity"]["events"], 5)
+            self.assertEqual(payload["replayed_events"], 5)
+            self.assertEqual(payload["lane"]["messages_seen"], 5)
+            self.assertEqual(payload["reference"]["messages_seen"], 5)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main([str(path), "--json"])
+            self.assertEqual(code, 1)
+            payload = json.loads(out.getvalue())
+            self.assertTrue(payload["strategy_equivalent"])
+            self.assertFalse(payload["validation_passed"])
+            self.assertTrue(payload["archive_integrity"]["complete"])
+            self.assertFalse(payload["archive_integrity"]["clean"])
+            self.assertEqual(payload["archive_integrity"]["parse_errors"], 1)
+
+    def test_reference_frozen_edge_vectors(self) -> None:
+        events = [
+            {
+                "action": "migrate",
+                "mint": "MINT_BOUNDARY",
+                "timestamp": 0,
+                "quoteInPool": 40.0,
+                "quoteMint": WSOL_MINT,
+                "pool": "pump-amm",
+                "poolId": "pool-boundary",
+            },
+            {
+                "action": "migrate",
+                "mint": "MINT_EXTREME",
+                "timestamp": 0,
+                "quoteInPool": 40.0,
+                "quoteMint": WSOL_MINT,
+                "pool": "pump-amm",
+                "poolId": "pool-extreme",
+            },
+            {
+                "action": "migrate",
+                "mint": "MINT_BAD_FIELDS",
+                "timestamp": 10,
+                "quoteInPool": 40.0,
+                "quoteMint": WSOL_MINT,
+                "pool": "pump-amm",
+                "poolId": "pool-bad",
+            },
+            {
+                "action": "migrate",
+                "mint": "MINT_BAD_LIQ",
+                "timestamp": 20,
+                "quoteInPool": None,
+                "quoteMint": WSOL_MINT,
+                "pool": "pump-amm",
+                "poolId": "pool-bad-liq",
+            },
+            {
+                "action": "migrate",
+                "mint": "MINT_DUP",
+                "timestamp": 30,
+                "quoteInPool": 40.0,
+                "quoteMint": WSOL_MINT,
+                "pool": "pump-amm",
+                "poolId": "pool-dup",
+            },
+            {
+                "action": "migrate",
+                "mint": "MINT_DUP",
+                "timestamp": 40,
+                "quoteInPool": 40.0,
+                "quoteMint": WSOL_MINT,
+                "pool": "pump-amm",
+                "poolId": "pool-dup",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_EXTREME",
+                "timestamp": 50,
+                "priceSol": 0.01,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-extreme",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_DUP",
+                "timestamp": 50,
+                "priceSol": 0.01,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-dup",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_DUP",
+                "timestamp": 60,
+                "priceSol": 0.02,
+                "quoteAmount": 2.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-dup",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_BAD_FIELDS",
+                "timestamp": 70,
+                "priceSol": 0.0,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-bad",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_BAD_FIELDS",
+                "timestamp": 75,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-bad",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_BAD_FIELDS",
+                "timestamp": 80,
+                "priceSol": 0.01,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-bad",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_BAD_FIELDS",
+                "timestamp": 90,
+                "priceSol": -1.0,
+                "quoteAmount": 0.2,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-bad",
+            },
+            {
+                "action": "buy",
+                "mint": "MINT_BOUNDARY",
+                "timestamp": 100,
+                "priceSol": 0.01,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-boundary",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_DUP",
+                "timestamp": 1045,
+                "priceSol": 0.03,
+                "quoteAmount": 0.3,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-dup",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_EXTREME",
+                "timestamp": 1050,
+                "priceSol": 1_000_000_000.0,
+                "quoteAmount": 1.0,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-extreme",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_BAD_FIELDS",
+                "timestamp": 1081,
+                "priceSol": 0.02,
+                "quoteAmount": 0.2,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-bad",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_BOUNDARY",
+                "timestamp": 1099,
+                "priceSol": 0.03,
+                "quoteAmount": 0.3,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-boundary",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_BOUNDARY",
+                "timestamp": 1099,
+                "priceSol": 0.04,
+                "quoteAmount": 0.4,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-boundary",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_BOUNDARY",
+                "timestamp": 1100,
+                "priceSol": 0.045,
+                "quoteAmount": 0.45,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-boundary",
+            },
+            {
+                "action": "sell",
+                "mint": "MINT_BOUNDARY",
+                "timestamp": 1101,
+                "priceSol": 0.05,
+                "quoteAmount": 0.5,
+                "quoteMint": WSOL_MINT,
+                "poolId": "pool-boundary",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = _signal_config(
+                Path(tmp),
+                horizon_ms=1_000,
+                freshness_ms=100,
+                entry_deadline_ms=100,
+                entry_window_ms=500,
+                notional_sol=0.2,
+                fee=0.0125,
+            )
+            lane, reference = replay_pair(events, config)
+        self.assertEqual(compare_replays(reference, lane), [])
+        self.assertEqual(lane.skips.get("already_open"), 1)
+        self.assertEqual(lane.skips.get("liquidity_or_pool"), 1)
+        by_mint = {trade["mint"]: trade for trade in lane.trades}
+        self.assertEqual(
+            set(by_mint),
+            {"MINT_BOUNDARY", "MINT_EXTREME", "MINT_BAD_FIELDS", "MINT_DUP"},
+        )
+        boundary = by_mint["MINT_BOUNDARY"]
+        self.assertEqual(boundary["entry_ts"], 100)
+        self.assertEqual(boundary["exit_ts"], 1_100)
+        self.assertEqual(boundary["exit_px"], 0.045)
+        self.assertAlmostEqual(boundary["return_pct"], 3.5, places=12)
+        boundary_pnl = 0.2 * (
+            (4.5 * (1 - 0.0125) / (1 + 0.0125)) - 1.0
+        )
+        self.assertAlmostEqual(boundary["pnl_sol"], boundary_pnl, places=12)
+
+        extreme = by_mint["MINT_EXTREME"]
+        self.assertEqual(extreme["exit_px"], 1_000_000_000.0)
+        self.assertAlmostEqual(extreme["return_pct"], 9.99, places=12)
+        extreme_pnl = 0.2 * (
+            (10.99 * (1 - 0.0125) / (1 + 0.0125)) - 1.0
+        )
+        self.assertAlmostEqual(extreme["pnl_sol"], extreme_pnl, places=12)
+
+        bad_fields = by_mint["MINT_BAD_FIELDS"]
+        self.assertEqual(bad_fields["entry_ts"], 80)
+        self.assertEqual(bad_fields["exit_reason"], "write_off")
+        self.assertIsNone(bad_fields["exit_px"])
+        self.assertAlmostEqual(bad_fields["return_pct"], -1.0, places=12)
+        self.assertAlmostEqual(bad_fields["pnl_sol"], -0.2, places=12)
+
+        duplicate = by_mint["MINT_DUP"]
+        self.assertEqual(duplicate["entry_ts"], 50)
+        self.assertEqual(duplicate["exit_ts"], 1_050)
+        self.assertEqual(duplicate["exit_px"], 0.03)
+        self.assertAlmostEqual(duplicate["return_pct"], 2.0, places=12)
+        duplicate_pnl = 0.2 * (
+            (3.0 * (1 - 0.0125) / (1 + 0.0125)) - 1.0
+        )
+        self.assertAlmostEqual(duplicate["pnl_sol"], duplicate_pnl, places=12)
+
+        # Equal-timestamp prints resolve to the later print; boundary prints
+        # at exactly the deadline are eligible while post-deadline prints are not.
+        self.assertEqual(
+            _reference_pick_exit_price(
+                [(1_099, 0.03), (1_099, 0.04)],
+                1_100,
+                freshness_ms=100,
+            ),
+            0.04,
+        )
+        self.assertEqual(
+            _reference_pick_exit_price(
+                [(1_099, 0.03), (1_100, 0.04), (1_100, 0.045), (1_101, 0.05)],
+                1_100,
+                freshness_ms=100,
+            ),
+            0.045,
+        )
 
     def test_reference_reducer_detects_production_formula_regression(self) -> None:
         events = _fixture_events()

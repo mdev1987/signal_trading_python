@@ -33,7 +33,10 @@ Run over plain or zstd-compressed JSONL archives (zstd requires the optional
 
 Archive integrity is part of validation: malformed JSON lines and non-object
 JSON rows make the command exit non-zero even when strategy outputs match.
-Use ``--allow-dirty`` only for explicit partial-archive analysis.
+``--max-events`` performs a bounded prefix replay and is reported as an
+incomplete/partial scan, also exiting non-zero by default. Use
+``--allow-dirty`` and/or ``--allow-partial`` only for explicit partial analysis;
+the output still reports the archive as dirty/incomplete.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ import math
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -776,13 +780,20 @@ def _iter_jsonl_binary(stream: Any) -> Iterator[bytes]:
 def iter_archive_events(
     paths: Iterable[Path],
     *,
-    stats: dict[str, int] | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Yield parsed JSON-object events from plain or zstd JSONL files."""
+    """Yield parsed JSON-object events from plain or zstd JSONL files.
+
+    When ``stats`` is supplied, ``scan_complete`` becomes true only after every
+    source file has been read to EOF. A bounded consumer therefore leaves it
+    false even when every line read so far was valid.
+    """
     if stats is not None:
         stats.setdefault("lines", 0)
         stats.setdefault("parse_errors", 0)
         stats.setdefault("non_objects", 0)
+        stats.setdefault("events", 0)
+        stats["scan_complete"] = False
     for path in paths:
         if path.name.endswith(".zst"):
             try:
@@ -801,11 +812,13 @@ def iter_archive_events(
         else:
             with path.open("rb") as handle:
                 yield from _parse_event_lines(_iter_jsonl_binary(handle), stats)
+    if stats is not None:
+        stats["scan_complete"] = True
 
 
 def _parse_event_lines(
     lines: Iterable[bytes],
-    stats: dict[str, int] | None,
+    stats: dict[str, Any] | None,
 ) -> Iterator[dict[str, Any]]:
     for line in lines:
         if stats is not None:
@@ -820,6 +833,8 @@ def _parse_event_lines(
             if stats is not None:
                 stats["non_objects"] = stats.get("non_objects", 0) + 1
             continue
+        if stats is not None:
+            stats["events"] = stats.get("events", 0) + 1
         yield event
 
 
@@ -833,23 +848,47 @@ def _summary_payload(summary: ReplaySummary) -> dict[str, Any]:
 
 
 def _archive_integrity(
-    stats: dict[str, int],
+    stats: dict[str, Any],
     *,
     allow_dirty: bool,
+    allow_partial: bool,
+    max_events: int,
 ) -> dict[str, Any]:
-    """Separate archive input integrity from strategy replay equivalence."""
+    """Separate archive input integrity/completeness from strategy equivalence."""
     parse_errors = int(stats.get("parse_errors", 0))
     non_objects = int(stats.get("non_objects", 0))
     lines = int(stats.get("lines", 0))
+    events = int(stats.get("events", 0))
+    scan_complete = bool(stats.get("scan_complete", False))
     clean = parse_errors == 0 and non_objects == 0
+    dirty = not clean
+    partial = not scan_complete
+    if dirty and partial:
+        status = "DIRTY_PARTIAL"
+    elif dirty:
+        status = "DIRTY"
+    elif partial:
+        status = "PARTIAL"
+    else:
+        status = "CLEAN"
+    acceptable = (clean or bool(allow_dirty)) and (
+        scan_complete or bool(allow_partial)
+    )
     return {
+        "status": status,
         "clean": clean,
+        "dirty": dirty,
+        "complete": scan_complete,
+        "scan_complete": scan_complete,
+        "partial": partial,
         "lines": lines,
+        "events": events,
         "parse_errors": parse_errors,
         "non_objects": non_objects,
+        "max_events": int(max_events),
         "allow_dirty": bool(allow_dirty),
-        "acceptable": clean or bool(allow_dirty),
-        "partial": bool(allow_dirty) and not clean,
+        "allow_partial": bool(allow_partial),
+        "acceptable": acceptable,
     }
 
 
@@ -858,8 +897,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Replay recorded PumpAPI events through the standalone paper lane "
-            "and the frozen reference reducer; exit non-zero on divergence "
-            "or dirty archive input."
+            "and the frozen reference reducer; exit non-zero on divergence, "
+            "dirty archive input, or an incomplete bounded scan."
         )
     )
     parser.add_argument(
@@ -871,7 +910,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-events",
         type=int,
         default=0,
-        help="stop after this many parsed events (0 = all)",
+        help=(
+            "stop after this many parsed events (0 = all). A bounded run is "
+            "reported as a partial scan unless --allow-partial is set"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -886,6 +928,14 @@ def build_parser() -> argparse.ArgumentParser:
             "explicit partial-archive analysis (integrity still reported dirty)"
         ),
     )
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "accept a bounded --max-events prefix replay even though the full "
+            "archive was not scanned (integrity still reported incomplete)"
+        ),
+    )
     return parser
 
 
@@ -893,26 +943,25 @@ def main(argv: Iterable[str] | None = None) -> int:
     """Run archive replay equivalence and return a process exit code."""
     args = build_parser().parse_args(list(argv) if argv is not None else None)
     files = expand_sources(args.sources)
-    stats: dict[str, int] = {}
+    stats: dict[str, Any] = {}
     event_iter: Iterable[dict[str, Any]] = iter_archive_events(
         files, stats=stats
     )
     if args.max_events > 0:
-        source_iter: Iterable[dict[str, Any]] = event_iter
-
-        def limited() -> Iterator[dict[str, Any]]:
-            for index, event in enumerate(source_iter):
-                if index >= args.max_events:
-                    break
-                yield event
-
-        event_iter = limited()
+        # ``islice`` stops without pulling one extra parsed event, so the
+        # reported line/event counts match what was actually replayed.
+        event_iter = islice(event_iter, args.max_events)
     with tempfile.TemporaryDirectory() as tmp:
         config = frozen_v8_printcap10_config(Path(tmp))
         lane, reference = replay_pair(event_iter, config)
     mismatches = compare_replays(reference, lane)
     strategy_equivalent = not mismatches
-    integrity = _archive_integrity(stats, allow_dirty=args.allow_dirty)
+    integrity = _archive_integrity(
+        stats,
+        allow_dirty=args.allow_dirty,
+        allow_partial=args.allow_partial,
+        max_events=args.max_events,
+    )
     validation_passed = strategy_equivalent and bool(integrity["acceptable"])
     if args.json:
         print(
@@ -920,6 +969,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 {
                     "validation_passed": validation_passed,
                     "strategy_equivalent": strategy_equivalent,
+                    "replayed_events": lane.messages_seen,
                     "archive_integrity": integrity,
                     "files": [str(path) for path in files],
                     "input": stats,
@@ -938,32 +988,50 @@ def main(argv: Iterable[str] | None = None) -> int:
             + ("EQUIVALENT" if strategy_equivalent else "MISMATCH")
         )
         integrity_line = (
-            ("CLEAN" if integrity["clean"] else "DIRTY")
-            + f" (lines={integrity['lines']} "
+            f"{integrity['status']} (lines={integrity['lines']} "
+            + f"events={integrity['events']} "
             + f"parse_errors={integrity['parse_errors']} "
-            + f"non_objects={integrity['non_objects']})"
+            + f"non_objects={integrity['non_objects']}; "
+            + (
+                "scan complete"
+                if integrity["scan_complete"]
+                else "scan incomplete"
+            )
+            + ")"
         )
-        if not integrity["clean"] and integrity["allow_dirty"]:
-            integrity_line += "; accepted via --allow-dirty (partial archive)"
+        if integrity["dirty"] and integrity["allow_dirty"]:
+            integrity_line += "; dirty rows accepted via --allow-dirty"
+        if integrity["partial"] and integrity["allow_partial"]:
+            integrity_line += "; prefix replay accepted via --allow-partial"
         print(f"archive integrity: {integrity_line}")
         if validation_passed:
             result = "PASS"
+            extras: list[str] = []
+            if integrity["dirty"]:
+                extras.append("dirty archive accepted")
             if integrity["partial"]:
-                result += " (partial archive)"
+                extras.append("partial archive")
+            if extras:
+                result += " (" + "; ".join(extras) + ")"
+        elif not strategy_equivalent:
+            result = "FAIL (strategy mismatch)"
+        elif integrity["dirty"] and not integrity["allow_dirty"]:
+            result = (
+                "FAIL (dirty archive input; use --allow-dirty for "
+                "partial analysis)"
+            )
         else:
-            reasons: list[str] = []
-            if not strategy_equivalent:
-                reasons.append("strategy mismatch")
-            if not integrity["acceptable"]:
-                reasons.append(
-                    "dirty archive input; use --allow-dirty for partial analysis"
-                )
-            result = "FAIL (" + "; ".join(reasons) + ")"
+            result = (
+                "PARTIAL (bounded/incomplete scan; use --allow-partial to "
+                "accept a prefix replay)"
+            )
         print(f"replay validation: {result}")
         print(
             f"files={len(files)} lines={stats.get('lines', 0)} "
+            f"parsed_events={stats.get('events', 0)} "
+            f"replayed_events={lane.messages_seen} "
             f"parse_errors={stats.get('parse_errors', 0)} "
-            f"events={lane.messages_seen} migrations={lane.migrations_seen} "
+            f"migrations={lane.migrations_seen} "
             f"accepted={lane.first_print_accepted} "
             f"closed={len(lane.trades)} open={len(lane.open_positions)} "
             f"pending={len(lane.pending)} "
