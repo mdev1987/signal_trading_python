@@ -186,11 +186,14 @@ PYTHONPATH=src .venv/bin/python -m stream_lane.replay \
 The command exits non-zero on strategy divergence. Archive integrity is
 validated separately: malformed JSON lines or non-object JSON rows make the
 command exit non-zero even when strategy outputs match, and both statuses are
-reported in text and JSON output. A bounded `--max-events` run is reported as
-`PARTIAL` with `scan_complete=false` unless `--allow-partial` is explicitly
-set, because unread archive lines were not validated. Use `--allow-dirty` and
-`--allow-partial` only for explicit partial-archive analysis. Regression tests
-in `tests/test_replay_validation.py` also pin fixture trades/PnL, deterministic
+reported in text and JSON output. A bounded `--max-events` run always reports
+archive integrity as `PARTIAL` with `scan_complete=false`, because unread
+archive lines were not validated, and exits non-zero by default;
+`--allow-partial` permits it to pass validation when strategy-equivalent while
+archive integrity remains `PARTIAL` and `scan_complete=false`. Negative
+`--max-events` values are rejected. Use `--allow-dirty` and `--allow-partial`
+only for explicit partial-archive analysis. Regression tests in
+`tests/test_replay_validation.py` also pin fixture trades/PnL, deterministic
 repeat runs, restart equivalence from a persisted open-position checkpoint,
 frozen edge-case vectors, and deterministic offline Jupiter quote replay.
 

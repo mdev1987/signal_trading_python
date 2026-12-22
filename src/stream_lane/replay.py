@@ -33,10 +33,12 @@ Run over plain or zstd-compressed JSONL archives (zstd requires the optional
 
 Archive integrity is part of validation: malformed JSON lines and non-object
 JSON rows make the command exit non-zero even when strategy outputs match.
-``--max-events`` performs a bounded prefix replay and is reported as an
-incomplete/partial scan, also exiting non-zero by default. Use
-``--allow-dirty`` and/or ``--allow-partial`` only for explicit partial analysis;
-the output still reports the archive as dirty/incomplete.
+``--max-events`` performs a bounded prefix replay whose archive integrity is
+always reported as partial (``scan_complete=false``) and which exits non-zero
+by default. ``--allow-partial`` permits such a prefix to pass validation when
+strategy-equivalent, while archive integrity remains reported partial and
+incomplete. Use ``--allow-dirty`` and/or ``--allow-partial`` only for explicit
+partial analysis; the output still reports the archive as dirty/incomplete.
 """
 
 from __future__ import annotations
@@ -892,6 +894,19 @@ def _archive_integrity(
     }
 
 
+def non_negative_int(value: str) -> int:
+    """Argparse type for a non-negative integer CLI option."""
+    try:
+        result = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "must be a non-negative integer"
+        ) from exc
+    if result < 0:
+        raise argparse.ArgumentTypeError("must be greater than or equal to zero")
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the archive replay-equivalence CLI parser."""
     parser = argparse.ArgumentParser(
@@ -908,11 +923,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-events",
-        type=int,
+        type=non_negative_int,
         default=0,
         help=(
-            "stop after this many parsed events (0 = all). A bounded run is "
-            "reported as a partial scan unless --allow-partial is set"
+            "stop after this many parsed events (0 = all). A bounded run "
+            "always reports partial archive integrity and fails validation "
+            "unless --allow-partial is set"
         ),
     )
     parser.add_argument(
@@ -932,8 +948,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-partial",
         action="store_true",
         help=(
-            "accept a bounded --max-events prefix replay even though the full "
-            "archive was not scanned (integrity still reported incomplete)"
+            "permit a bounded --max-events prefix replay to pass validation "
+            "when strategy-equivalent (archive integrity remains PARTIAL and "
+            "scan_complete=false)"
         ),
     )
     return parser

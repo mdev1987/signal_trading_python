@@ -453,6 +453,15 @@ class ReplayEquivalenceTests(unittest.TestCase):
         self.assertTrue(payload["archive_integrity"]["allow_partial"])
         self.assertTrue(payload["archive_integrity"]["acceptable"])
 
+    def test_cli_rejects_negative_and_non_integer_max_events(self) -> None:
+        for bad_value in ("-1", "not-an-int"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as raised:
+                    main([str(FIXTURE_PATH), "--max-events", bad_value])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--max-events", err.getvalue())
+
     def test_cli_rejects_dirty_archive_unless_allow_dirty(self) -> None:
         fixture_lines = [
             line
