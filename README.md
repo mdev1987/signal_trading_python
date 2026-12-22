@@ -1,0 +1,197 @@
+# v8-printcap10 Solana Migration Lane
+
+A standalone Python project containing only the running **v8-printcap10** strategy and the code it depends on: PumpAPI migration/trade ingestion, Jupiter Swap API V2 quoting and live swapping, PIT RugCheck/Helius/CabalSpy snapshots, SQLite-free JSON/JSONL persistence, and Telegram notifications.
+
+Source of truth: the live-running lane on the VPS (`stream-migrate` at commit `e0624ea`). Research scripts, replay tools, old docs, old bot lanes and unrelated packages are intentionally omitted.
+
+## Strategy in one screen
+
+- **Signal:** PumpAPI `migrate` event with `quoteMint == WSOL`, `quoteInPool >= LANE_MIN_LIQUIDITY_SOL`, and `pool` in `LANE_ALLOWED_POOLS`.
+- **Entry:** first qualifying `buy` print within `LANE_ENTRY_DEADLINE_MS` (default 150 ms) whose canonical SOL notional is at least `LANE_MIN_NOTIONAL_SOL`. Running paper lane also:
+  - abandons a first buy below `LANE_MIN_FIRST_PRINT_SOL` (0.5 SOL),
+  - abandons a first buy at or above `LANE_MAX_FIRST_PRINT_SOL` (10 SOL),
+  - requires a Jupiter entry quote (paper) or prepares, guards, signs and broadcasts one (live).
+- **Quote guards:** impact ceiling 25% (paper; fallback to direct pump-amm model enabled), symmetric price-gap guard 3×, slippage ladder 50..1000 bps, up to eight outer entry attempts, `quote_not_ready` retry threshold 8.
+- **Exit:** at `LANE_HORIZON_S` (30 s), paper marks at the last print at/before the deadline (stale print = −100% write-off); live prepares and executes a real sell of the exact token amount, retrying separately while the position remains open.
+- **Costs:** paper model uses 1.25% per side; live PnL uses actual on-chain fill amounts, fees, Jito tip and token-account rent.
+- **Filter snapshots:** RugCheck, Helius `getAsset`, and optionally CabalSpy are recorded to `filters.jsonl` for qualifying migrations, before liquidity/pause gates. They never gate entries.
+
+## Project layout
+
+```text
+src/
+  stream_migrate_lane.py    # lane event loop, strategy, persistence, paper/live wiring
+  config.py                 # LANE_* environment defaults for CLI flags
+  execution_simulator.py    # direct-pool reserve parser and shadow pricing
+  key_crypto.py             # password-encrypted wallet key envelope
+  rent_reclaim.py           # SPL CloseAccount transaction builder
+  paper_bot/
+    models.py               # WSOL mint + FillQuote
+    quotes.py               # Jupiter read-only quote client + metadata resolver
+    execution.py            # Jupiter live order/sign/execute + Solana RPC helpers
+    notifier.py             # best-effort Telegram reporter
+README.md
+.env.example                # full configuration template (secrets blank)
+.env                        # local running configuration (chmod 600, never commit)
+pyproject.toml
+oxfile.toml                # paper app definition for oxmgr
+oxfile.canary.toml         # pre-registered live-canary app definition (not started)
+tests/test_canary_gate.py  # canary preset/guard regression checks
+```
+
+## Install
+
+Requires Python 3.11+ (the VPS runs Python 3.14).
+
+```bash
+cd /home/mdev/Programming/signals_trading_v8_printcap10_standalone
+python -m venv .venv
+. .venv/bin/activate
+pip install -U pip
+pip install -e .
+```
+
+Or with `uv`:
+
+```bash
+uv venv
+uv pip install -e .
+```
+
+## Configure
+
+`.env` is already populated from the running VPS lane and is ignored by Git. Keep it private:
+
+```bash
+chmod 600 .env
+```
+
+Use `.env.example` as the complete reference for every variable. Secrets live only in `.env` (or the process environment), never in strategy fingerprints or logs.
+
+Precedence matches the Python lane:
+
+```text
+CLI flag > process environment > .env file > built-in default
+```
+
+## Run the paper lane (matches VPS)
+
+The current VPS lane is paper-only:
+
+```bash
+PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
+  --run-dir output/paper/stream_migrate_v8_printcap10_20261218
+```
+
+`.env` supplies the strategy settings (`LANE_MAX_FIRST_PRINT_SOL=10`, 0.2 SOL notional, 30 s horizon, etc.) and `LIVE_TRADING_ENABLED=0`. The lane writes:
+
+- `state.json` — positions, counters, strategy fingerprint
+- `summary.json` — atomically replaced stats/config snapshot
+- `trades.jsonl` — closed paper/live trades
+- `quotes.jsonl` — entry, round-trip and exit quote rows with direct/direct-locked shadows
+- `filters.jsonl` — RugCheck/Helius/CabalSpy snapshots
+- `prints.jsonl` — print journal between state checkpoints
+- `marks.jsonl` — optional closed-position intrabar marks (`LANE_MARK_LOG=1`)
+- `intents.jsonl` — live broadcast/confirm/unknown/ATA-reclaim journal
+
+Do not point two processes at the same run directory. `lane.lock` enforces one process per directory.
+
+## Run live (opt-in twice)
+
+Live mode is implemented and live-ready, but intentionally disabled by default. Enable only with a dedicated wallet, a separate live run directory, and explicit operator approval:
+
+1. Configure `SOLANA_RPC_URL`, and either `SOLANA_PRIVATE_KEY` or `SOLANA_PRIVATE_KEY_ENC` + `SOLANA_KEY_PASSWORD`.
+2. Set `LIVE_TRADING_ENABLED=1` in `.env`.
+3. Start with both `--mode live` and `--execute`:
+
+```bash
+PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
+  --mode live --execute \
+  --run-dir output/live/stream_migrate_v8_printcap10_live
+```
+
+The live path is `prepare unsigned order → run entry guards → sign locally → journal signature → POST /execute → confirm`:
+
+- Caps: `LANE_LIVE_MAX_NOTIONAL_SOL`, mint allowlist `LIVE_MINT_ALLOWLIST`, daily loss cap `LANE_LIVE_MAX_DAILY_LOSS_SOL`, reserve `LANE_LIVE_MIN_SOL_RESERVE`, fee budget `LANE_LIVE_MAX_FEE_SOL`.
+- Wallet drift reconciliation: `LANE_LIVE_RECONCILE_INTERVAL_S`, `LANE_LIVE_WALLET_DRIFT_SOL`.
+- On `SIGTERM`, open live positions can be closed within `LANE_LIVE_STOP_CLOSE_S` (configurable via `LANE_LIVE_CLOSE_ON_STOP`), and unsold positions remain persisted for operator reconciliation.
+- After a full exit, empty token accounts can be closed to reclaim ATA rent (`LANE_LIVE_RECLAIM_ATA_RENT=1`).
+- Ambiguous broadcasts are reconciled from confirmed on-chain transaction deltas; unresolved entries block new entries instead of retrying blindly.
+
+**Safety:** this project can sign and broadcast Solana transactions when live mode is explicitly armed. Never commit `.env`, never put a wallet key in a shell command, and test with a small dedicated wallet first.
+
+## Telegram bot
+
+Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `LANE_NOTIFY=1`). The lane sends best-effort lifecycle notifications for startup, pause/resume (`SIGUSR1`), position open, position close and graceful shutdown. Sends are rate-limited and Telegram outages never block trading.
+
+## Process signals
+
+- `SIGINT` / `SIGTERM`: graceful shutdown, persist state/summary, flush notifications; live mode attempts bounded close if enabled.
+- `SIGUSR1`: toggle pause/resume for new entries (open positions continue to exit).
+
+## Canary gate readiness
+
+The standalone project includes the pre-registered v8 live-canary preset and a
+separate oxmgr definition (`oxfile.canary.toml`). It is **ready to launch** but
+is **not armed or started** by the paper deployment.
+
+The canary preset pins:
+
+| item | value |
+|---|---|
+| app / run directory | `stream-migrate-canary` / `output/live/stream_migrate_v8_printcap10_canary01` |
+| rule / venue | v8, WSOL, `pump-amm`, ≥30 SOL liquidity |
+| entry | first BUY ≤150 ms, ≥0.5 SOL floor, no first-print cap |
+| stake / concurrency | `0.1 SOL`, `max_open=1` |
+| impact guard | `--entry-impact-source price`, price gap 3× (fallback off) |
+| quote retries | 8, `quote_not_ready` threshold 8 |
+| live caps | max notional `0.1 SOL`, reserve `0.05 SOL`, daily loss `0.15 SOL` |
+| fee ceiling | `0.0025 SOL` (priority + Jito + network) |
+| close rules | retry 5 s, alert after 12 attempts, close-on-stop on, 30 s stop deadline |
+| ATA rent reclaim | off in canary preset |
+| files | separate live run directory, guaranteed by separate app name |
+
+Activation checklist (all required before real funds are used):
+
+- [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total).
+- [ ] `SOLANA_RPC_URL` and wallet key configured; prefer the encrypted
+      `SOLANA_PRIVATE_KEY_ENC` envelope with `SOLANA_KEY_PASSWORD` supplied by
+      a secret launcher/environment (never stored in `.env` or Git).
+- [ ] Canary app environment explicitly sets `LIVE_TRADING_ENABLED=1` (the
+      included `oxfile.canary.toml` does this) and starts with
+      `--mode live --execute --preset canary-v8`.
+- [ ] Operator records the paper comparator before launch:
+      `python3 src/v8_regime_monitor.py` is not part of this standalone project;
+      record `summary.json`/`trades.jsonl` metrics manually or via the deployed
+      monitor.
+- [ ] Operator verifies the kill switch (`oxmgr stop stream-migrate-canary`) and
+      places the **first live trade manually**, checking the signature on-chain.
+- [ ] Named operator watches the first session; stop rules from
+      `docs/V8_LIVE_CANARY_PREREGISTRATION.md` apply (≥95% confirmations,
+      zero unknown broadcasts, latency p90 ≤500 ms, 15/30-trade PnL/haircut
+      gates, daily loss cap stops new entries).
+- [ ] Never run the paper and canary apps against the same run directory; the
+      canary must use its own directory and app.
+
+Verify the preset/gates locally before launch:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+```
+
+Then, only when the checklist is complete and the operator is ready:
+
+```bash
+oxmgr validate oxfile.canary.toml
+oxmgr apply oxfile.canary.toml
+oxmgr status stream-migrate-canary
+```
+
+The canary runs with real funds when armed. Keep `LIVE_TRADING_ENABLED=0` in
+the paper `.env`; do not copy live key material into the paper lane.
+
+## Notes
+
+- Paper and live positions/trades share the same code path; live fills are booked from actual executed amounts and chain fees/rent, not from paper marks.
+- The strategy fingerprint refuses to resume a run directory when any strategy/live-environment setting changes.
+- Keep `LANE_CABALSPY_SAMPLE=0` unless you have a CabalSpy credit budget; each billed call costs credits.

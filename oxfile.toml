@@ -1,0 +1,25 @@
+version = 1
+
+# Standalone v8-printcap10 paper lane (same strategy/run directory as the
+# running VPS lane). Copy this project to
+# /home/mdev/Programming/signals_trading_v8_printcap10_standalone first.
+#
+# Paper only: LIVE_TRADING_ENABLED=0 comes from .env and the command has no
+# --mode live/--execute. Only one process may use the run directory.
+
+[[apps]]
+name = "stream-migrate"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --run-dir /home/mdev/Programming/signals_trading/output/paper/stream_migrate_v8_printcap10_20261218"
+cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
+restart_policy = "always"
+max_restarts = 100
+crash_restart_limit = 5
+restart_delay_secs = 10
+stop_signal = "SIGTERM"
+stop_timeout_secs = 45
+unified_logs = true
+
+[apps.env]
+PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/mdev"
+PYTHONUNBUFFERED = "1"
