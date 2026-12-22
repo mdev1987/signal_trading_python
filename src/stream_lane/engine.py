@@ -144,6 +144,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self.feed_health = FeedHealth()
         self.event_pipeline: EventPipeline | None = None
         self._feed_connected = False
+        self._feed_interrupt: asyncio.Event | None = None
         self._feed_pipeline_rebuild_required = False
         self._feed_reconnect_initial_backoff_s = 1.0
         self._feed_reconnect_max_backoff_s = 30.0
@@ -229,6 +230,20 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 reason,
                 cleared,
             )
+        self._interrupt_active_feed()
+    def _interrupt_active_feed(self) -> None:
+        """Wake an idle websocket receive loop so the lane can reconnect.
+
+        Consumer termination and critical handler failures both call
+        ``_mark_feed_unhealthy``. Without this signal the receiver could wait
+        indefinitely for another frame while the existing websocket remains
+        open. Signaling the interrupt makes the run loop cancel the receive
+        task, close the connection and enter the normal fresh-pipeline recovery
+        path.
+        """
+        interrupt = self._feed_interrupt
+        if interrupt is not None:
+            interrupt.set()
     def _on_feed_connected(self) -> bool:
         """Record a verified connection and finish recovery only when ready."""
         self._feed_connected = True
@@ -321,6 +336,30 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             reason = "event_submit_rejected"
         self._mark_feed_unhealthy(reason)
         return False
+    async def _receive_websocket_frames(
+        self,
+        websocket: Any,
+        interrupt: asyncio.Event,
+        *,
+        started: float,
+        on_frame_accepted: Any | None = None,
+    ) -> None:
+        """Submit websocket frames in order until close or interruption."""
+        async for raw in websocket:
+            if interrupt.is_set():
+                return
+            if not await self._submit_event(raw):
+                return
+            if on_frame_accepted is not None:
+                on_frame_accepted()
+            if self._stop.is_set():
+                return
+            if self.config.max_seconds and (
+                time.monotonic() - started >= self.config.max_seconds
+            ):
+                self._stop_reason = "max_seconds"
+                self._stop.set()
+                return
     def _entry_event_is_stale(
         self,
         event_ts: int,
@@ -1460,6 +1499,11 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
         backoff = self._feed_reconnect_initial_backoff_s
+
+        def reset_backoff() -> None:
+            nonlocal backoff
+            backoff = self._feed_reconnect_initial_backoff_s
+
         try:
             while not self._stop.is_set():
                 if self.config.max_seconds and (
@@ -1476,24 +1520,59 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                         ping_timeout=20,
                         max_size=2**24,
                     ) as websocket:
-                        self._on_feed_connected()
-                        LOGGER.info(
-                            "connected to %s | listening for migrations",
-                            self.config.url,
+                        interrupt = asyncio.Event()
+                        self._feed_interrupt = interrupt
+                        receive_task = asyncio.create_task(
+                            self._receive_websocket_frames(
+                                websocket,
+                                interrupt,
+                                started=started,
+                                on_frame_accepted=reset_backoff,
+                            )
                         )
-                        async for raw in websocket:
-                            if not await self._submit_event(raw):
-                                break
-                            backoff = self._feed_reconnect_initial_backoff_s
-                            if self._stop.is_set():
-                                break
-                            if self.config.max_seconds and (
-                                time.monotonic() - started
-                                >= self.config.max_seconds
+                        interrupt_waiter = asyncio.create_task(interrupt.wait())
+                        try:
+                            connected = self._on_feed_connected()
+                            pipeline = self.event_pipeline
+                            if (
+                                not connected
+                                or not self.feed_health.healthy
+                                or pipeline is None
+                                or not pipeline.accepting
                             ):
-                                self._stop_reason = "max_seconds"
-                                self._stop.set()
-                                break
+                                LOGGER.warning(
+                                    "feed connection rejected: ordered pipeline not ready"
+                                )
+                                interrupt.set()
+                            else:
+                                LOGGER.info(
+                                    "connected to %s | listening for migrations",
+                                    self.config.url,
+                                )
+                            done, _pending = await asyncio.wait(
+                                {receive_task, interrupt_waiter},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if receive_task in done:
+                                # Propagate network/protocol errors to the
+                                # reconnect handler below.
+                                receive_task.result()
+                            elif interrupt_waiter in done:
+                                LOGGER.warning(
+                                    "feed receive interrupted (%s); reconnecting",
+                                    self.feed_health.reason or "feed_incident",
+                                )
+                        finally:
+                            for task in (receive_task, interrupt_waiter):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(
+                                receive_task,
+                                interrupt_waiter,
+                                return_exceptions=True,
+                            )
+                            if self._feed_interrupt is interrupt:
+                                self._feed_interrupt = None
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # network/protocol errors are expected

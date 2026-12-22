@@ -45,6 +45,32 @@ class _FakeWebSocket:
         return iterator()
 
 
+class _IdleWebSocket:
+    """Yields frames then stays open without sending any more frames."""
+
+    def __init__(self, frames: list[str], idle: asyncio.Event) -> None:
+        self._frames = frames
+        self._idle = idle
+        self.closed = False
+
+    async def __aenter__(self) -> "_IdleWebSocket":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed = True
+        return None
+
+    def __aiter__(self):
+        async def iterator():
+            for frame in self._frames:
+                await asyncio.sleep(0)
+                yield frame
+            # Remain open and idle: no further frames arrive.
+            await self._idle.wait()
+
+        return iterator()
+
+
 def _migrate(mint: str = "MINT", ts: int | None = None) -> str:
     if ts is None:
         ts = int(time.time() * 1000)
@@ -333,6 +359,73 @@ class PipelineIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(lane.feed_health.healthy)
             self.assertEqual(lane.feed_health.recoveries, 1)
 
+
+    async def test_consumer_termination_interrupts_idle_websocket_and_recovers(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False, notify=False),
+                {},
+            )
+            lane.log_banner = lambda: None  # type: ignore[method-assign]
+            lane._feed_reconnect_initial_backoff_s = 0.01
+            lane._feed_reconnect_max_backoff_s = 0.02
+            first_idle = asyncio.Event()
+            first_socket: dict[str, _IdleWebSocket] = {}
+            old_pipeline: dict[str, object] = {}
+            connects = {"count": 0}
+
+            async def wait_for_first_pending() -> None:
+                for _ in range(500):
+                    if "MINT-A" in lane.pending:
+                        return
+                    await asyncio.sleep(0)
+                raise AssertionError("first migration was not processed")
+
+            async def wait_for_second_pending() -> None:
+                for _ in range(500):
+                    if "MINT-B" in lane.pending:
+                        return
+                    await asyncio.sleep(0)
+                raise AssertionError("fresh migration was not processed")
+
+            def fake_connect(*_args: object, **_kwargs: object):
+                connects["count"] += 1
+                if connects["count"] == 1:
+                    socket = _IdleWebSocket([_migrate("MINT-A")], first_idle)
+                    first_socket["socket"] = socket
+                    return socket
+                return _FakeWebSocket(
+                    [_migrate("MINT-B")],
+                    lane._stop.set,
+                    before_close=wait_for_second_pending,
+                )
+
+            with mock.patch.object(engine_module.websockets, "connect", fake_connect):
+                run_task = asyncio.create_task(lane.run())
+                await wait_for_first_pending()
+                pipeline = lane.event_pipeline
+                assert pipeline is not None
+                old_pipeline["pipeline"] = pipeline
+                task = pipeline._task
+                assert task is not None
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                # No further frame is sent on the first websocket; the lane must
+                # still close it, rebuild the pipeline and reconnect.
+                await asyncio.wait_for(run_task, timeout=3.0)
+
+            self.assertEqual(connects["count"], 2)
+            self.assertTrue(first_socket["socket"].closed)
+            self.assertTrue(old_pipeline["pipeline"].closed)
+            self.assertTrue(lane.feed_health.healthy)
+            self.assertEqual(lane.feed_health.recoveries, 1)
+            self.assertNotIn("MINT-A", lane.pending)
+            self.assertIn("MINT-B", lane.pending)
+            counters = lane.metrics.snapshot()["counters"]
+            self.assertEqual(counters["event_consumer_terminated"], 1)
+            self.assertGreaterEqual(counters["feed_disconnects"], 1)
 
     async def test_reconnect_rejects_old_migration_and_first_print(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

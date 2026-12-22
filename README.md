@@ -83,8 +83,10 @@ The pipeline fails closed:
   immediately without waiting for another WebSocket frame: feed health becomes
   `unhealthy`, non-in-flight pending candidates are cleared, pending quote tasks
   cannot open positions, and live entries recheck health before signing and
-  again before broadcast. Intentional cancellation during shutdown or reconnect
-  is not classified as a new incident.
+  again before broadcast. The active WebSocket receive task is interrupted as
+  well, so an idle-but-open connection is closed and reconnected to a fresh
+  pipeline without requiring another incoming frame. Intentional cancellation
+  during shutdown or reconnect is not classified as a new incident.
 - Malformed JSON or non-object frames are critical (`malformed_frame`) and are
   counted in failure metrics; unknown valid event actions are ignored and
   counted separately.
