@@ -1026,13 +1026,18 @@ class LiveExecutionMixin:
                 balance_after=self._live_balance,
             )
         )
+    def _live_exit_blocked(self) -> bool:
+        """True when an unresolved broadcast or unreadable journal blocks exits."""
+        reason = self.live_blocked_reason or ""
+        return reason.startswith("unresolved_") or reason == "intents_unreadable"
     def _schedule_live_close(self, position: Position) -> None:
         """Schedule a bounded live exit attempt when due and not already in flight."""
         if position.mint in self._live_close_tasks:
             return
-        if (self.live_blocked_reason or "").startswith("unresolved_"):
-            # A previous exit broadcast may have landed. Let the operator
-            # reconcile the wallet rather than risk selling twice.
+        if self._live_exit_blocked():
+            # A previous exit broadcast may have landed, or the intent journal
+            # cannot be verified. Let the operator reconcile the wallet rather
+            # than risk selling twice.
             return
         now_ms = int(time.time() * 1000)
         if (
@@ -1357,10 +1362,10 @@ class LiveExecutionMixin:
         """
         if self.live is None or not self.positions:
             return
-        if (self.live_blocked_reason or "").startswith("unresolved_"):
+        if self._live_exit_blocked():
             LOGGER.warning(
-                "live stop: unresolved broadcast; positions kept for "
-                "operator reconciliation"
+                "live stop: %s; positions kept for operator reconciliation",
+                self.live_blocked_reason,
             )
             return
         deadline = time.monotonic() + max(1.0, self.config.live_stop_close_s)

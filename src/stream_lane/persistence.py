@@ -230,8 +230,20 @@ class PersistenceMixin:
                 merged = dict(prepared_rows.get(key) or {})
                 merged.update(row)
                 confirmed_entries[str(row["mint"])] = merged
+        malformed: set[str] = set()
         for mint, row in confirmed_exits.items():
-            exit_at = int(row.get("at") or 0)
+            try:
+                exit_at = int(row.get("at") or 0)
+                exit_value = float(row.get("value_sol") or 0.0)
+                float(row.get("price_sol") or 0.0)
+                float(row.get("fee_sol") or 0.0)
+                float(row.get("rent_sol") or 0.0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                malformed.add(mint)
+                LOGGER.error(
+                    "malformed confirmed exit intent for %s: %s", mint, exc
+                )
+                continue
             position = self.positions.get(mint)
             if position is None:
                 # The process may have died after the entry confirmed and even
@@ -239,14 +251,32 @@ class PersistenceMixin:
                 entry_row = confirmed_entries.get(mint)
                 if entry_row is None:
                     continue
-                entry_at = int(entry_row.get("at") or 0)
+                try:
+                    entry_at = int(entry_row.get("at") or 0)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    malformed.add(mint)
+                    LOGGER.error(
+                        "malformed confirmed entry intent for %s: %s",
+                        mint,
+                        exc,
+                    )
+                    continue
                 if exit_at and exit_at < entry_at:
                     continue
-                if float(row.get("value_sol") or 0.0) <= 0:
+                if exit_value <= 0:
                     continue
-                recovered = self._position_from_confirmed_entry(
-                    mint, entry_row
-                )
+                try:
+                    recovered = self._position_from_confirmed_entry(
+                        mint, entry_row
+                    )
+                except (TypeError, ValueError, OverflowError) as exc:
+                    malformed.add(mint)
+                    LOGGER.error(
+                        "malformed confirmed entry intent for %s: %s",
+                        mint,
+                        exc,
+                    )
+                    continue
                 if recovered is None:
                     continue
                 if self._record_confirmed_exit_recovery(recovered, row):
@@ -261,17 +291,24 @@ class PersistenceMixin:
         for mint, row in confirmed_entries.items():
             if mint in self.positions:
                 continue
-            exit_row = confirmed_exits.get(mint)
-            if exit_row is not None:
-                entry_at = int(row.get("at") or 0)
-                exit_at = int(exit_row.get("at") or 0)
-                if (
-                    exit_at >= entry_at
-                    and float(exit_row.get("value_sol") or 0.0) > 0
-                ):
+            try:
+                exit_row = confirmed_exits.get(mint)
+                if exit_row is not None:
+                    entry_at = int(row.get("at") or 0)
+                    exit_at = int(exit_row.get("at") or 0)
+                    if (
+                        exit_at >= entry_at
+                        and float(exit_row.get("value_sol") or 0.0) > 0
+                    ):
+                        continue
+                position = self._position_from_confirmed_entry(mint, row)
+                if position is None:
                     continue
-            position = self._position_from_confirmed_entry(mint, row)
-            if position is None:
+            except (TypeError, ValueError, OverflowError) as exc:
+                malformed.add(mint)
+                LOGGER.error(
+                    "malformed confirmed entry intent for %s: %s", mint, exc
+                )
                 continue
             self.positions[mint] = position
             self.prints[mint].append((position.entry_ts, position.entry_px))
@@ -284,6 +321,14 @@ class PersistenceMixin:
             )
             LOGGER.warning(
                 "recovered confirmed live entry for %s; it will be sold", mint
+            )
+        if malformed:
+            self.live_blocked_reason = "unresolved_intents_malformed"
+            LOGGER.error(
+                "live entries and exits blocked: %d malformed confirmed "
+                "intent(s): %s",
+                len(malformed),
+                ", ".join(sorted(malformed)[:3]),
             )
         unresolved = sorted(
             key for key, event in latest.items() if event in ("broadcast", "unknown")

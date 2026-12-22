@@ -3173,6 +3173,107 @@ class IntegrityTests(unittest.TestCase):
                 lane.recover_live_intents()
             self.assertEqual(lane.live_blocked_reason, "intents_unreadable")
 
+    def test_unreadable_intents_blocks_live_exit_retries(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor()
+            lane.live = fake  # type: ignore[assignment]
+            position = Position(
+                mint="MINT",
+                trigger_ts=1,
+                entry_ts=1,
+                entry_px=1e-6,
+                notional_sol=0.02,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=200.0,
+                delay_ms=0,
+                last_px=1e-6,
+                last_ts=1,
+                quote_mint=WSOL_MINT,
+                entry_out_amount=1_000_000_000,
+                entry_signature="sig-entry",
+                entry_value_sol=0.02,
+                live=True,
+            )
+            lane.positions["MINT"] = position
+            (Path(tmp) / "intents.jsonl").write_text("", encoding="utf-8")
+            with mock.patch(
+                "stream_lane.persistence.read_jsonl",
+                side_effect=OSError("disk full"),
+            ):
+                lane.recover_live_intents()
+            self.assertEqual(lane.live_blocked_reason, "intents_unreadable")
+            lane._schedule_live_close(position)
+            self.assertEqual(lane._live_close_tasks, set())
+            await lane._close_on_stop()
+            self.assertEqual(fake.executed, [])
+            self.assertIn("MINT", lane.positions)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_malformed_confirmed_intents_block_without_crashing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            lane = _live_lane(tmp)
+            position = Position(
+                mint="MINT",
+                trigger_ts=1,
+                entry_ts=1,
+                entry_px=1e-6,
+                notional_sol=0.02,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=200.0,
+                delay_ms=0,
+                last_px=1e-6,
+                last_ts=1,
+                quote_mint=WSOL_MINT,
+                entry_out_amount=1_000_000_000,
+                entry_signature="sig-entry",
+                entry_value_sol=0.02,
+                live=True,
+            )
+            lane.positions["MINT"] = position
+            lane.persist_state()
+            rows = [
+                {
+                    "event": "confirmed",
+                    "intent_id": "exit-1",
+                    "action": "exit",
+                    "mint": "MINT",
+                    "signature": "sig-exit",
+                    "price_sol": 2e-6,
+                    "value_sol": "not-a-number",
+                    "at": 1_000_200,
+                },
+                {
+                    "event": "confirmed",
+                    "intent_id": "entry-bad",
+                    "action": "entry",
+                    "mint": "OTHER",
+                    "signature": "sig-other",
+                    "price_sol": 1e-6,
+                    "value_sol": 0.02,
+                    "at": "not-a-number",
+                },
+            ]
+            (run / "intents.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows) + "\n",
+                encoding="utf-8",
+            )
+            restored = _live_lane(tmp)
+            restored.load_state(now_ms=1_000_300)
+            restored.recover_live_intents()
+            self.assertEqual(
+                restored.live_blocked_reason, "unresolved_intents_malformed"
+            )
+            self.assertIn("MINT", restored.positions)
+            self.assertNotIn("OTHER", restored.positions)
+            restored._schedule_live_close(restored.positions["MINT"])
+            self.assertEqual(restored._live_close_tasks, set())
+
     def test_wallet_mismatch_block_survives_restart_until_reconciled(self) -> None:
         async def scenario(tmp: str) -> StreamMigrateLane:
             lane = _live_lane(tmp)
