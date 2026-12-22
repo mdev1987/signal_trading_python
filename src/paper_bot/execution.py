@@ -450,7 +450,10 @@ class LiveSolanaExecutor:
     def _client_or_create(self) -> httpx.AsyncClient:
         """Return the shared async HTTP client, creating it lazily."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self.config.timeout_s)
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.config.timeout_s),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            )
         return self._client
 
     async def close(self) -> None:

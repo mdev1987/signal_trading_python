@@ -175,7 +175,10 @@ class TokenMetadataResolver:
     async def _get_client(self) -> httpx.AsyncClient:
         """Return the shared metadata HTTP client, creating it lazily."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self.timeout_s)
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout_s),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            )
         return self._client
 
     async def close(self) -> None:
@@ -297,7 +300,10 @@ class JupiterQuoteProvider:
     async def _get_client(self) -> httpx.AsyncClient:
         """Return the shared Jupiter HTTP client, creating it lazily."""
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self.timeout_s)
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(self.timeout_s),
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            )
         return self._client
 
     async def close(self) -> None:

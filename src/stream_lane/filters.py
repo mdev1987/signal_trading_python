@@ -30,7 +30,8 @@ class FilterRecorder:
         self.semaphore = asyncio.Semaphore(max(1, config.filter_concurrency))
         self.path = config.run_dir / "filters.jsonl"
         self.client = httpx.AsyncClient(
-            timeout=httpx.Timeout(config.filter_timeout_s)
+            timeout=httpx.Timeout(config.filter_timeout_s),
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
         )
         self.tasks: set[asyncio.Task[None]] = set()
         self.credits_spent = 0.0
