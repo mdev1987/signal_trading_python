@@ -23,6 +23,10 @@ class RecoverableEventError(Exception):
     """An explicitly recoverable per-frame error; processing may continue."""
 
 
+class CriticalEventError(Exception):
+    """An explicitly non-recoverable event error; fail closed and stop feed."""
+
+
 class EventPipeline:
     """Bounded FIFO queue feeding one event handler in strict order."""
 

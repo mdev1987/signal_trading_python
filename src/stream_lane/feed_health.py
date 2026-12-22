@@ -1,11 +1,11 @@
 """Fail-closed feed health state used to gate new entries.
 
-A healthy feed allows normal strategy processing. Any data-integrity incident
-(queue overflow or a critical handler failure) moves the lane to ``unhealthy``
-and blocks new entries. Recovery is an explicit two-step transition so entries
-cannot resume merely because a callback fired: the lane must begin recovery
-(typically on a fresh connection) and then complete it after the ordered
-pipeline has been rebuilt and pending candidates reconciled.
+A healthy feed allows normal strategy processing. Any data-integrity or
+transport incident (WebSocket closure, queue overflow or a critical handler
+failure) moves the lane to ``unhealthy`` and blocks new entries. Recovery is an
+explicit two-step transition so entries cannot resume merely because a callback
+fired: the lane must rebuild the ordered pipeline, establish a verified fresh
+connection, and only then complete recovery.
 """
 
 from __future__ import annotations

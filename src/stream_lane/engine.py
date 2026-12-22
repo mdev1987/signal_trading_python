@@ -31,7 +31,7 @@ from .shared import (
 from .persistence import PersistenceMixin
 from .notifications import NotificationMixin
 from .quote_handling import QuoteHandlingMixin
-from .events import EventPipeline
+from .events import CriticalEventError, EventPipeline
 from .feed_health import FeedHealth
 from .live import LiveExecutionMixin
 from .metrics import Metrics
@@ -143,6 +143,10 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self.metrics = Metrics()
         self.feed_health = FeedHealth()
         self.event_pipeline: EventPipeline | None = None
+        self._feed_connected = False
+        self._feed_pipeline_rebuild_required = False
+        self._feed_reconnect_initial_backoff_s = 1.0
+        self._feed_reconnect_max_backoff_s = 30.0
     def _create_event_pipeline(self, *, max_queue: int = 4096) -> EventPipeline:
         """Build the ordered frame pipeline wired to the lane's health callback."""
         return EventPipeline(
@@ -154,9 +158,15 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
     def _on_event_handler_critical(self, exc: BaseException) -> None:
         """Fail closed when the ordered event consumer hits a critical error."""
         self.metrics.increment("event_handler_critical_errors")
-        self._mark_feed_unhealthy("event_handler_error")
+        reason = (
+            "malformed_frame"
+            if isinstance(exc, CriticalEventError)
+            else "event_handler_error"
+        )
+        self._mark_feed_unhealthy(reason)
         LOGGER.error(
-            "critical event handler failure blocked entries: %s: %s",
+            "critical event handler failure blocked entries (%s): %s: %s",
+            reason,
             type(exc).__name__,
             exc,
         )
@@ -181,6 +191,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
     def _mark_feed_unhealthy(self, reason: str) -> None:
         """Block new entries and reconcile pending state on a feed incident."""
         changed = self.feed_health.mark_unhealthy(reason)
+        self._feed_pipeline_rebuild_required = True
         cleared = self._clear_pending_for_feed_incident()
         self.metrics.gauge("feed_healthy", 0.0)
         if changed:
@@ -196,30 +207,77 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 reason,
                 cleared,
             )
-    def recover_feed(self, reason: str = "manual") -> None:
-        """Explicitly restore healthy feed state after integrity is verified."""
-        if self.feed_health.healthy:
-            return
-        self.feed_health.begin_recovery(reason)
-        self._complete_feed_recovery(reason)
-    def _complete_feed_recovery(self, reason: str) -> None:
-        """Allow entries again once a fresh ordered feed is connected."""
-        if self.feed_health.complete_recovery():
-            self.metrics.increment("feed_recoveries")
-            self.metrics.gauge("feed_healthy", 1.0)
-            LOGGER.info("feed healthy (%s); entries enabled", reason)
+    def _on_feed_connected(self) -> bool:
+        """Record a verified connection and finish recovery only when ready."""
+        self._feed_connected = True
+        self.metrics.gauge("feed_connected", 1.0)
+        if self.feed_health.recovering:
+            return self._complete_feed_recovery("reconnect")
+        return True
+    def _complete_feed_recovery(self, reason: str) -> bool:
+        """Allow entries again only with a verified connection and fresh pipeline."""
+        if not self.feed_health.recovering:
+            LOGGER.warning("feed recovery completion ignored: not recovering")
+            return False
+        if not self._feed_connected:
+            LOGGER.warning(
+                "feed recovery completion blocked: no verified websocket connection"
+            )
+            return False
+        pipeline = self.event_pipeline
+        if (
+            self._feed_pipeline_rebuild_required
+            or pipeline is None
+            or not pipeline.accepting
+        ):
+            LOGGER.warning(
+                "feed recovery completion blocked: ordered pipeline not ready"
+            )
+            return False
+        if not self.feed_health.complete_recovery():
+            return False
+        self._feed_pipeline_rebuild_required = False
+        self.metrics.increment("feed_recoveries")
+        self.metrics.gauge("feed_healthy", 1.0)
+        LOGGER.info("feed healthy (%s); entries enabled", reason)
+        return True
+    async def _handle_feed_disconnect(
+        self, reason: str = "websocket_disconnected"
+    ) -> None:
+        """Fail closed on transport loss and discard the old ordered pipeline."""
+        if self.feed_health.healthy or self.feed_health.recovering:
+            self._mark_feed_unhealthy(reason)
+        else:
+            # Preserve the original incident reason while still reconciling
+            # pending state and discarding any queued stale frames.
+            self._clear_pending_for_feed_incident()
+        self._feed_connected = False
+        self.metrics.gauge("feed_connected", 0.0)
+        self.metrics.increment("feed_disconnects")
+        self._feed_pipeline_rebuild_required = True
+        pipeline = self.event_pipeline
+        self.event_pipeline = None
+        if pipeline is not None:
+            await pipeline.abort()
     async def _prepare_feed_recovery(self) -> None:
         """Rebuild the ordered pipeline before reconnecting an unhealthy feed."""
         if self.feed_health.healthy:
             return
+        self._feed_connected = False
+        self.metrics.gauge("feed_connected", 0.0)
         self.feed_health.begin_recovery("reconnect")
         self.metrics.gauge("feed_healthy", 0.0)
         pipeline = self.event_pipeline
-        if pipeline is None or not pipeline.accepting:
+        if (
+            self._feed_pipeline_rebuild_required
+            or pipeline is None
+            or not pipeline.accepting
+        ):
             if pipeline is not None:
                 await pipeline.abort()
             self.event_pipeline = self._create_event_pipeline()
             self.event_pipeline.start()
+            self._feed_pipeline_rebuild_required = False
     async def _submit_event(self, raw: bytes | str) -> bool:
         """Submit one frame and fail closed when the pipeline rejects it."""
         pipeline = self.event_pipeline
@@ -243,10 +301,14 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         """Parse one raw feed frame and dispatch migration or trade events."""
         try:
             event = _loads(raw)
-        except Exception:
-            return
+        except Exception as exc:
+            self.metrics.increment("malformed_frames")
+            raise CriticalEventError(
+                f"malformed frame: {type(exc).__name__}: {exc}"
+            ) from exc
         if not isinstance(event, dict):
-            return
+            self.metrics.increment("malformed_frames")
+            raise CriticalEventError("event is not a JSON object")
         self.messages_seen += 1
         self._last_msg_mono = time.monotonic()
         action = event.get("action")
@@ -254,6 +316,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             self._on_migrate(event)
         elif action in ("buy", "sell"):
             self._on_trade(event)
+        else:
+            self.metrics.increment("unknown_event_types")
     def _on_migrate(self, event: dict[str, Any]) -> None:
         """Process a migration trigger through recorder, gate checks and candidate creation."""
         mint = event.get("mint")
@@ -1294,7 +1358,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self.event_pipeline.start()
         self._tick_task = asyncio.create_task(self.tick_loop())
         started = time.monotonic()
-        backoff = 1.0
+        backoff = self._feed_reconnect_initial_backoff_s
         try:
             while not self._stop.is_set():
                 if self.config.max_seconds and (
@@ -1311,16 +1375,15 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                         ping_timeout=20,
                         max_size=2**24,
                     ) as websocket:
+                        self._on_feed_connected()
                         LOGGER.info(
                             "connected to %s | listening for migrations",
                             self.config.url,
                         )
-                        backoff = 1.0
-                        if self.feed_health.recovering:
-                            self._complete_feed_recovery("reconnect")
                         async for raw in websocket:
                             if not await self._submit_event(raw):
                                 break
+                            backoff = self._feed_reconnect_initial_backoff_s
                             if self._stop.is_set():
                                 break
                             if self.config.max_seconds and (
@@ -1333,13 +1396,39 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # network/protocol errors are expected
+                    if self._stop.is_set():
+                        break
                     LOGGER.warning(
                         "feed disconnected (%s); reconnecting in %.0f s",
                         exc,
                         backoff,
                     )
+                    await self._handle_feed_disconnect("websocket_disconnected")
+                    self.metrics.gauge("feed_reconnect_backoff_s", backoff)
                     await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, 30.0)
+                    backoff = min(
+                        backoff * 2, self._feed_reconnect_max_backoff_s
+                    )
+                    continue
+                finally:
+                    self._feed_connected = False
+                    self.metrics.gauge("feed_connected", 0.0)
+                if self._stop.is_set():
+                    break
+                reason = (
+                    "websocket_disconnected"
+                    if self.feed_health.healthy
+                    else (self.feed_health.reason or "websocket_disconnected")
+                )
+                LOGGER.warning(
+                    "feed closed (%s); reconnecting in %.0f s",
+                    reason,
+                    backoff,
+                )
+                await self._handle_feed_disconnect(reason)
+                self.metrics.gauge("feed_reconnect_backoff_s", backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, self._feed_reconnect_max_backoff_s)
         finally:
             await self.shutdown()
     async def shutdown(self) -> None:
