@@ -129,7 +129,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         self._started_mono = time.monotonic()
         self._tick_task: asyncio.Task[None] | None = None
         self._stats_dirty = True
-        self._last_summary = 0.0
+        self._last_summary: float | None = 0.0
         self._last_live_balance_check = 0.0
         self._started_at = int(time.time() * 1000)
         # Console observability counters. These are not persisted: they answer

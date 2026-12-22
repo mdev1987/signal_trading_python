@@ -809,52 +809,62 @@ class PersistenceMixin:
     def write_summary(self, *, force: bool = False) -> None:
         """Persist state and atomically replace summary.json with current config/stats."""
         now = time.monotonic()
-        if not force and now - self._last_summary < 15.0:
+        if (
+            not force
+            and self._last_summary is not None
+            and now - self._last_summary < 15.0
+        ):
             return
-        # Persist on every summary tick, not only while a position is open.
-        # The gate counters live in state.json, and a flat run that only updated
-        # summary.json would lose them on the next restart.
-        self.persist_state()
-        payload = {
-            "rule": "scanner_pumpfun_amm_migrate_liquidity_v1",
-            "mode": self.config.mode,
-            "config": {
-                "min_liquidity_sol": self.config.min_liquidity_sol,
-                "allowed_pools": sorted(self.config.allowed_pools),
-                "horizon_ms": self.config.horizon_ms,
-                "freshness_ms": self.config.freshness_ms,
-                "entry_window_ms": self.config.entry_window_ms,
-                "entry_deadline_ms": self.config.entry_deadline_ms,
-                "min_notional_sol": self.config.min_notional_sol,
-                "min_first_print_sol": self.config.min_first_print_sol,
-                "max_first_print_sol": self.config.max_first_print_sol,
-                "notional_sol": self.config.notional_sol,
-                "starting_sol": self.config.starting_sol,
-                "fee": self.config.fee,
-                "record_filters": self.config.record_filters,
-                "cabalspy_sample": self.config.cabalspy_sample,
-                "quote_checks": self.config.quote_checks,
-                "entry_quote_required": self.config.entry_quote_required,
-                "max_entry_price_impact_pct": (
-                    self.config.max_entry_price_impact_pct
-                ),
-                "max_entry_price_gap": self.config.max_entry_price_gap,
-                "quote_slippage_bps": self.config.quote_slippage_bps,
-                "quote_max_slippage_bps": self.config.quote_max_slippage_bps,
-                "quote_timeout_s": self.config.quote_timeout_s,
-                "live_max_notional_sol": self.config.live_max_notional_sol,
-                "live_min_sol_reserve": self.config.live_min_sol_reserve,
-                "live_max_daily_loss_sol": self.config.live_max_daily_loss_sol,
-                "live_slippage_bps": self.config.live_slippage_bps,
-                "live_max_slippage_bps": self.config.live_max_slippage_bps,
-                "live_max_fee_sol": self.config.live_max_fee_sol,
-            },
-            "stats": self.stats(),
-            "updated_at": int(time.time() * 1000),
-        }
-        # Atomic replace: the monitor may read summary.json at any moment and
-        # must never see a truncated half-written file.
-        atomic_write_json(self.summary_path, payload)
+        try:
+            # Persist on every summary tick, not only while a position is open.
+            # The gate counters live in state.json, and a flat run that only
+            # updated summary.json would lose them on the next restart.
+            self.persist_state()
+            payload = {
+                "rule": "scanner_pumpfun_amm_migrate_liquidity_v1",
+                "mode": self.config.mode,
+                "config": {
+                    "min_liquidity_sol": self.config.min_liquidity_sol,
+                    "allowed_pools": sorted(self.config.allowed_pools),
+                    "horizon_ms": self.config.horizon_ms,
+                    "freshness_ms": self.config.freshness_ms,
+                    "entry_window_ms": self.config.entry_window_ms,
+                    "entry_deadline_ms": self.config.entry_deadline_ms,
+                    "min_notional_sol": self.config.min_notional_sol,
+                    "min_first_print_sol": self.config.min_first_print_sol,
+                    "max_first_print_sol": self.config.max_first_print_sol,
+                    "notional_sol": self.config.notional_sol,
+                    "starting_sol": self.config.starting_sol,
+                    "fee": self.config.fee,
+                    "record_filters": self.config.record_filters,
+                    "cabalspy_sample": self.config.cabalspy_sample,
+                    "quote_checks": self.config.quote_checks,
+                    "entry_quote_required": self.config.entry_quote_required,
+                    "max_entry_price_impact_pct": (
+                        self.config.max_entry_price_impact_pct
+                    ),
+                    "max_entry_price_gap": self.config.max_entry_price_gap,
+                    "quote_slippage_bps": self.config.quote_slippage_bps,
+                    "quote_max_slippage_bps": self.config.quote_max_slippage_bps,
+                    "quote_timeout_s": self.config.quote_timeout_s,
+                    "live_max_notional_sol": self.config.live_max_notional_sol,
+                    "live_min_sol_reserve": self.config.live_min_sol_reserve,
+                    "live_max_daily_loss_sol": self.config.live_max_daily_loss_sol,
+                    "live_slippage_bps": self.config.live_slippage_bps,
+                    "live_max_slippage_bps": self.config.live_max_slippage_bps,
+                    "live_max_fee_sol": self.config.live_max_fee_sol,
+                },
+                "stats": self.stats(),
+                "updated_at": int(time.time() * 1000),
+            }
+            # Atomic replace: the monitor may read summary.json at any moment
+            # and must never see a truncated half-written file.
+            atomic_write_json(self.summary_path, payload)
+        except BaseException:
+            # Invalidate any earlier success, including after a failed forced
+            # write, so the next normal tick retries immediately.
+            self._last_summary = None
+            raise
         # Only advance the throttle after both writes succeed, so a transient
         # disk failure is retried on the next tick instead of waiting 15 s.
         self._last_summary = time.monotonic()

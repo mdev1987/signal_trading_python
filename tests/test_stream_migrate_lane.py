@@ -2738,7 +2738,7 @@ class IntegrityTests(unittest.TestCase):
             lane.persist_state = flaky_persist  # type: ignore[method-assign]
             with self.assertRaises(OSError):
                 lane.write_summary()
-            self.assertEqual(lane._last_summary, 0.0)
+            self.assertIsNone(lane._last_summary)
             # The failed tick must not start the 15 s throttle window.
             lane.write_summary()
             self.assertEqual(calls["n"], 2)
@@ -2771,7 +2771,7 @@ class IntegrityTests(unittest.TestCase):
             ):
                 with self.assertRaises(OSError):
                     lane.write_summary()
-                self.assertEqual(lane._last_summary, 0.0)
+                self.assertIsNone(lane._last_summary)
                 lane.write_summary()
                 self.assertEqual(calls["n"], 2)
                 self.assertGreater(lane._last_summary, 0.0)
@@ -2780,6 +2780,42 @@ class IntegrityTests(unittest.TestCase):
             )
             self.assertEqual(payload["mode"], "paper")
 
+    def test_failed_forced_summary_invalidates_previous_throttle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(run_dir=Path(tmp), record_filters=False), {}
+            )
+            # Establish a recent successful summary write.
+            lane.write_summary(force=True)
+            self.assertIsNotNone(lane._last_summary)
+            lane._last_summary = time.monotonic() - 5.0
+            from stream_lane import persistence
+
+            real_atomic = persistence.atomic_write_json
+            calls = {"n": 0}
+
+            def flaky_atomic(path: Path, payload: object) -> None:
+                if path.name == "summary.json":
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise OSError("disk full")
+                real_atomic(path, payload)
+
+            with mock.patch(
+                "stream_lane.persistence.atomic_write_json",
+                side_effect=flaky_atomic,
+            ):
+                with self.assertRaises(OSError):
+                    lane.write_summary(force=True)
+                self.assertIsNone(lane._last_summary)
+                # The next normal tick must retry immediately, not wait out the
+                # previous successful write's 15 s window.
+                lane.write_summary()
+                self.assertEqual(calls["n"], 2)
+                self.assertGreater(lane._last_summary, 0.0)
+                # A successful write still starts a fresh throttle window.
+                lane.write_summary()
+                self.assertEqual(calls["n"], 2)
 
     def test_summary_with_candidates_is_history_without_state(self) -> None:
         cases = [
