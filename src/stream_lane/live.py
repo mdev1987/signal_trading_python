@@ -490,15 +490,82 @@ class LiveExecutionMixin:
             confirmed_at_ms=int(time.time() * 1000),
             fill_ratio=fill_ratio,
         )
-    async def _attach_fee(self, fill: LiveFill, mint: str) -> LiveFill:
-        """Attach the executed fee and token-account rent.
+    def _apply_chain_deltas(
+        self,
+        fill: LiveFill,
+        prepared: PreparedOrder | None,
+        deltas: dict[str, float | int],
+    ) -> None:
+        """Reconcile a confirmed fill's swap value and size from its receipt.
 
-        One ``getTransaction`` call yields both. A configured Jito tip is a
-        transfer instruction, so ``meta.fee`` does not include it; add it once.
-        Rent is signed: positive when a token account was created (SOL
-        locked), negative when one was closed (refunded). If the transaction
-        cannot be read, the fee falls back to a best-effort lookup and rent
-        stays unknown rather than being guessed.
+        ``/execute`` reports route input/output totals, which can omit a direct
+        SOL transfer included in the same wallet transaction. The taker's
+        confirmed lamport and token deltas are the wallet truth: strip cluster
+        fee, Jito tip and net token-account rent to get the swap value.
+        """
+        if prepared is None or prepared.side not in ("buy", "sell"):
+            return
+        raw_tokens = deltas.get("token_delta")
+        if raw_tokens is None:
+            return
+        token_delta = int(raw_tokens)
+        if prepared.side == "buy":
+            if token_delta <= 0:
+                return
+            size = token_delta / (10**prepared.token_decimals)
+            expected_size = prepared.out_amount / (10**prepared.token_decimals)
+            value_sol = max(
+                0.0,
+                -float(deltas.get("sol_delta") or 0.0)
+                - float(deltas.get("fee_sol") or 0.0)
+                - float(deltas.get("tip_sol") or 0.0)
+                - float(deltas.get("rent_sol") or 0.0),
+            )
+            in_amount = int(round(value_sol * 1_000_000_000))
+            out_amount = abs(token_delta)
+        else:
+            if token_delta >= 0:
+                return
+            size = abs(token_delta) / (10**prepared.token_decimals)
+            expected_size = prepared.in_amount / (10**prepared.token_decimals)
+            value_sol = max(
+                0.0,
+                float(deltas.get("sol_delta") or 0.0)
+                + float(deltas.get("fee_sol") or 0.0)
+                + float(deltas.get("tip_sol") or 0.0)
+                + float(deltas.get("rent_sol") or 0.0),
+            )
+            in_amount = abs(token_delta)
+            out_amount = int(round(value_sol * 1_000_000_000))
+        if size <= 0 or value_sol <= 0:
+            return
+        fill.size = size
+        fill.value_sol = value_sol
+        fill.price_sol = value_sol / size
+        fill.quote.price_sol = fill.price_sol
+        fill.quote.in_amount = in_amount
+        fill.quote.out_amount = out_amount
+        fill.quote.raw["confirmed_deltas"] = dict(deltas)
+        if expected_size > 0:
+            fill.fill_ratio = size / expected_size
+
+    async def _attach_fee(
+        self,
+        fill: LiveFill,
+        mint: str,
+        *,
+        prepared: PreparedOrder | None = None,
+    ) -> LiveFill:
+        """Attach executed fee, token-account rent and chain swap value.
+
+        One ``getTransaction`` call yields all three. A configured Jito tip is
+        a transfer instruction, so ``meta.fee`` does not include it; add it
+        once. Rent is signed: positive when a token account was created (SOL
+        locked), negative when one was closed (refunded). With ``prepared``,
+        the fill's value and size are also reconciled against the confirmed
+        wallet deltas, catching any direct SOL transfer omitted by ``/execute``.
+        If the transaction cannot be read, the fee falls back to a best-effort
+        lookup and rent stays unknown rather than being guessed.
         """
         if self.live is None or not fill.signature:
             return fill
@@ -508,6 +575,7 @@ class LiveExecutionMixin:
         try:
             deltas = await self.live.transaction_deltas(fill.signature, mint)
             if deltas is not None and "fee_sol" in deltas:
+                self._apply_chain_deltas(fill, prepared, deltas)
                 fill.fee_sol = float(deltas["fee_sol"]) + tip
                 fill.fee_known = True
                 fill.rent_sol = float(deltas.get("rent_sol") or 0.0)
@@ -747,7 +815,7 @@ class LiveExecutionMixin:
                 if recovered is not None:
                     try:
                         recovered = await self._attach_fee(
-                            recovered, prepared.mint
+                            recovered, prepared.mint, prepared=prepared
                         )
                     except Exception as fee_exc:  # noqa: BLE001 - best effort
                         LOGGER.warning(
@@ -855,7 +923,9 @@ class LiveExecutionMixin:
         # The broadcast succeeded. A fee/rent lookup failure must never turn
         # a confirmed fill into a failed or ambiguous one.
         try:
-            fill = await self._attach_fee(fill, prepared.mint)
+            fill = await self._attach_fee(
+                fill, prepared.mint, prepared=prepared
+            )
         except Exception as fee_exc:  # noqa: BLE001 - best effort
             LOGGER.warning(
                 "live fee lookup failed after confirmed %s for %s: %s",

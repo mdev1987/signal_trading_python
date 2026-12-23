@@ -1466,6 +1466,8 @@ class _FakeLiveExecutor:
         exit_fill: LiveFill | None = None,
         fee_sol: float | None = None,
         deltas: dict[str, float | int] | None = None,
+        deltas_by_signature: dict[str, dict[str, float | int] | None]
+        | None = None,
     ) -> None:
         self.entry = entry
         self.exit_order = exit_order
@@ -1476,6 +1478,7 @@ class _FakeLiveExecutor:
         self.exit_fill = exit_fill
         self.fee_sol = fee_sol
         self.deltas = deltas
+        self.deltas_by_signature = deltas_by_signature
         self.prepare_buy_calls: list[tuple[str, float]] = []
         self.prepare_sell_calls: list[tuple[str, int]] = []
         self.executed: list[str] = []
@@ -1521,6 +1524,11 @@ class _FakeLiveExecutor:
     async def transaction_deltas(
         self, signature: str | None, mint: str
     ) -> dict[str, float | int] | None:
+        if (
+            self.deltas_by_signature is not None
+            and signature in self.deltas_by_signature
+        ):
+            return self.deltas_by_signature[signature]
         return self.deltas
 
     async def token_balance_raw(self, mint: str) -> int:
@@ -1753,6 +1761,118 @@ class LiveLaneTests(unittest.TestCase):
             confirmed = _intents(tmp)[-1]
             self.assertEqual(confirmed["signature"], "sig-entry")
             self.assertAlmostEqual(confirmed["value_sol"], 0.02)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_entry_books_actual_wallet_value_including_transfer(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=10_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                entry=_prepared_order(),
+                deltas={
+                    "sol_delta": -0.02209233,
+                    "token_delta": 1_000_000_000,
+                    "fee_sol": 0.000007,
+                    "tip_sol": 0.00001,
+                    "rent_sol": 0.00203928,
+                    "rent_known": True,
+                },
+            )
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+
+            position = lane.positions["MINT"]
+            self.assertAlmostEqual(position.entry_value_sol or 0.0, 0.02003605)
+            self.assertAlmostEqual(
+                position.entry_px, 0.02003605 / 1000.0
+            )
+            self.assertAlmostEqual(position.entry_fee_sol or 0.0, 0.000017)
+            self.assertAlmostEqual(position.entry_rent_sol or 0.0, 0.00203928)
+            self.assertTrue(position.entry_fee_known)
+            self.assertTrue(position.entry_rent_known)
+            self.assertAlmostEqual(
+                lane._live_balance or 0.0,
+                1.0 - 0.02003605 - 0.000017 - 0.00203928,
+            )
+            confirmed = _intents(tmp)[-1]
+            self.assertEqual(confirmed["event"], "confirmed")
+            self.assertAlmostEqual(confirmed["value_sol"], 0.02003605)
+            self.assertAlmostEqual(confirmed["fee_sol"], 0.000017)
+            self.assertAlmostEqual(confirmed["rent_sol"], 0.00203928)
+            self.assertEqual(confirmed["in_amount"], 20_036_050)
+            self.assertEqual(confirmed["out_amount"], 1_000_000_000)
+            self.assertAlmostEqual(
+                confirmed["price_sol"], 0.02003605 / 1000.0
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_confirmed_round_trip_books_chain_values_for_entry_and_exit(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, live_jito_tip_lamports=10_000)
+            lane.live = _FakeLiveExecutor(  # type: ignore[assignment]
+                entry=_prepared_order(),
+                exit_order=_prepared_order(
+                    action="exit",
+                    side="sell",
+                    in_amount=1_000_000_000,
+                    out_amount=30_000_000,
+                ),
+                deltas_by_signature={
+                    "sig-entry": {
+                        "sol_delta": -0.02209233,
+                        "token_delta": 1_000_000_000,
+                        "fee_sol": 0.000007,
+                        "tip_sol": 0.00001,
+                        "rent_sol": 0.00203928,
+                        "rent_known": True,
+                    },
+                    "sig-exit": {
+                        "sol_delta": 0.029983,
+                        "token_delta": -1_000_000_000,
+                        "fee_sol": 0.000007,
+                        "tip_sol": 0.00001,
+                        "rent_sol": 0.0,
+                        "rent_known": True,
+                    },
+                },
+            )
+            lane.handle_raw(json.dumps(migrate()))
+            lane.handle_raw(json.dumps(buy(1_000_100, 1.0e-6)))
+            await asyncio.sleep(0.1)
+            lane.close_due(1_060_201)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(lane.positions, {})
+            trade = lane.trades[0]
+            self.assertAlmostEqual(trade["entry_value_sol"], 0.02003605)
+            self.assertAlmostEqual(trade["exit_value_sol"], 0.03)
+            self.assertAlmostEqual(trade["entry_fee_sol"], 0.000017)
+            self.assertAlmostEqual(trade["exit_fee_sol"], 0.000017)
+            self.assertAlmostEqual(trade["fees_sol"], 0.000034)
+            self.assertAlmostEqual(trade["pnl_sol"], 0.00992995)
+            self.assertAlmostEqual(
+                trade["return_pct"],
+                0.029983 / (0.02003605 + 0.000017) - 1.0,
+            )
+            self.assertTrue(trade["fees_known"])
+            self.assertTrue(trade["rent_known"])
+            self.assertAlmostEqual(trade["entry_rent_sol"], 0.00203928)
+            self.assertAlmostEqual(
+                lane._live_balance or 0.0,
+                1.0
+                - 0.02003605
+                - 0.000017
+                - 0.00203928
+                + 0.029983,
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
