@@ -1257,6 +1257,177 @@ class QuoteRobustnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.reason, "token_metadata_http")
 
 
+class CloseAccountTests(unittest.IsolatedAsyncioTestCase):
+    OWNER = "8tyAik6H5Xa8EKxf6xm1Lf6wpDzFa8WjQkUjr6zQ1tuc"
+    MINT = "2wWesVzCW6vQ74LVFiwxsY5aaME9oarK4ARVuVqjpump"
+    TOKEN_2022_ATA = "HU3QgR6mEgi42KhgmgwnYt3jNdgtB79dAVzvo3dw13ib"
+
+    def executor(
+        self, client: _FakeHttpClient, **overrides: object
+    ) -> LiveSolanaExecutor:
+        config = LiveExecutionConfig(
+            enabled=True,
+            private_key=TEST_PRIVATE_KEY,
+            rpc_url="https://rpc.invalid",
+            **overrides,
+        )
+        return LiveSolanaExecutor(config, client=client)  # type: ignore[arg-type]
+
+    def test_token_2022_ata_derivation_and_program(self) -> None:
+        from solders.pubkey import Pubkey
+
+        from rent_reclaim import (
+            ASSOCIATED_TOKEN_PROGRAM_ID,
+            TOKEN_2022_PROGRAM_ID,
+            TOKEN_PROGRAM_ID,
+            close_account_instruction,
+            derive_ata,
+        )
+
+        owner = Pubkey.from_string(self.OWNER)
+        mint = Pubkey.from_string(self.MINT)
+        self.assertEqual(
+            str(derive_ata(owner, mint, TOKEN_2022_PROGRAM_ID)),
+            self.TOKEN_2022_ATA,
+        )
+        self.assertNotEqual(
+            derive_ata(owner, mint, TOKEN_PROGRAM_ID),
+            derive_ata(owner, mint, TOKEN_2022_PROGRAM_ID),
+        )
+        self.assertEqual(
+            str(derive_ata(owner, mint)),
+            "CHP25U722uh8z2wioa33yDMrzxARvJFQx4nKq5n5qD4w",
+        )
+        instruction = close_account_instruction(
+            owner, mint, TOKEN_2022_PROGRAM_ID
+        )
+        self.assertEqual(str(instruction.program_id), TOKEN_2022_PROGRAM_ID)
+        self.assertEqual(instruction.data, bytes([9]))
+        self.assertEqual(str(instruction.accounts[0].pubkey), self.TOKEN_2022_ATA)
+        self.assertEqual(
+            instruction.accounts[1].pubkey, owner
+        )
+        self.assertEqual(
+            instruction.accounts[2].pubkey, owner
+        )
+        self.assertNotEqual(
+            str(instruction.program_id), TOKEN_PROGRAM_ID
+        )
+
+    async def test_close_token_account_uses_mints_token_program(self) -> None:
+        from solders.hash import Hash
+        from solders.pubkey import Pubkey
+        from solders.transaction import VersionedTransaction
+
+        from rent_reclaim import TOKEN_2022_PROGRAM_ID, derive_ata
+
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "value": {
+                                "blockhash": str(Hash.default()),
+                                "lastValidBlockHeight": 1,
+                            }
+                        },
+                    },
+                ),
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "value": {
+                                "owner": TOKEN_2022_PROGRAM_ID,
+                                "data": {"parsed": {"type": "mint"}},
+                            }
+                        },
+                    },
+                ),
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": "close-signature",
+                    },
+                ),
+            ]
+        )
+        executor = self.executor(client)
+        signature = await executor.close_token_account(self.MINT)
+        self.assertEqual(signature, "close-signature")
+        self.assertEqual(
+            [call["json"]["method"] for call in client.calls],
+            ["getLatestBlockhash", "getAccountInfo", "sendTransaction"],
+        )
+        owner = _owner_from_key(TEST_PRIVATE_KEY)
+        mint = Pubkey.from_string(self.MINT)
+        self.assertEqual(
+            client.calls[1]["json"]["params"],
+            [self.MINT, {"encoding": "jsonParsed"}],
+        )
+        signed = client.calls[2]["json"]["params"][0]
+        transaction = VersionedTransaction.from_bytes(base64.b64decode(signed))
+        message = transaction.message
+        program = Pubkey.from_string(TOKEN_2022_PROGRAM_ID)
+        self.assertIn(program, message.account_keys)
+        instruction = message.instructions[0]
+        self.assertEqual(
+            message.account_keys[instruction.program_id_index], program
+        )
+        self.assertEqual(
+            message.account_keys[instruction.accounts[0]],
+            derive_ata(owner, mint, TOKEN_2022_PROGRAM_ID),
+        )
+        self.assertEqual(message.account_keys[instruction.accounts[1]], owner)
+
+    async def test_close_token_account_rejects_unknown_mint_owner(self) -> None:
+        from solders.hash import Hash
+
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "value": {
+                                "blockhash": str(Hash.default()),
+                                "lastValidBlockHeight": 1,
+                            }
+                        },
+                    },
+                ),
+                _FakeResponse(
+                    200,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"value": {"owner": "NotATokenProgram"}},
+                    },
+                ),
+            ]
+        )
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor.close_token_account(self.MINT)
+        self.assertEqual(caught.exception.reason, "live_close_token_program")
+        self.assertEqual(len(client.calls), 2)
+
+
+def _owner_from_key(private_key: str) -> "object":
+    from solders.keypair import Keypair
+
+    return Keypair.from_base58_string(private_key).pubkey()
+
+
 class _FakeExecutor:
     def __init__(self) -> None:
         self.config = LiveExecutionConfig(enabled=True, private_key="x")

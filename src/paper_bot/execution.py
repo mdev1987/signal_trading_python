@@ -1087,7 +1087,10 @@ class LiveSolanaExecutor:
             from solders.hash import Hash
             from solders.pubkey import Pubkey
 
-            from rent_reclaim import build_close_transaction
+            from rent_reclaim import (
+                TOKEN_PROGRAM_IDS,
+                build_close_transaction,
+            )
         except ImportError as exc:  # pragma: no cover - packaging failure
             raise LiveExecutionError(
                 "live_missing_solders",
@@ -1105,8 +1108,26 @@ class LiveSolanaExecutor:
                     "live_rpc_blockhash",
                     "getLatestBlockhash returned no blockhash",
                 )
+            mint_info = await self._rpc(
+                "getAccountInfo", [mint, {"encoding": "jsonParsed"}]
+            )
+            mint_value = (
+                mint_info.get("value") if isinstance(mint_info, dict) else None
+            )
+            token_program_id = (
+                mint_value.get("owner") if isinstance(mint_value, dict) else None
+            )
+            if token_program_id not in TOKEN_PROGRAM_IDS:
+                raise LiveExecutionError(
+                    "live_close_token_program",
+                    f"mint {mint} has unexpected token program: "
+                    f"{token_program_id!r}",
+                )
             transaction = build_close_transaction(
-                keypair, Pubkey.from_string(mint), Hash.from_string(blockhash)
+                keypair,
+                Pubkey.from_string(mint),
+                Hash.from_string(blockhash),
+                token_program_id,
             )
             signed = base64.b64encode(bytes(transaction)).decode()
             signature = await self._rpc(
