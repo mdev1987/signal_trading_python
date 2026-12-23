@@ -377,6 +377,7 @@ class LiveExecutionMixin:
                 if rejection in {
                     "entry_quote_impact",
                     "entry_quote_price_gap",
+                    "entry_quote_premium_cap",
                     "entry_quote_invalid",
                     "live_insufficient_balance",
                     "live_daily_loss_cap",
@@ -1107,7 +1108,62 @@ class LiveExecutionMixin:
         """True when an unresolved broadcast or unreadable journal blocks exits."""
         reason = self.live_blocked_reason or ""
         return reason.startswith("unresolved_") or reason == "intents_unreadable"
-    def _schedule_live_close(self, position: Position) -> None:
+    def _live_stop_loss_due(self, position: Position, now_ms: int) -> bool:
+        """Return True when a fresh mark has breached the live stop-loss.
+
+        Only feed marks received within ``freshness_ms`` can trigger: a stale
+        mark is not evidence of the current price. The cutoff is the executed
+        entry price, so entry slippage is part of the position's own baseline.
+        """
+        pct = self.config.live_stop_loss_pct
+        if pct <= 0 or position.entry_px <= 0:
+            return False
+        if now_ms - position.last_ts > self.config.freshness_ms:
+            return False
+        return position.last_px <= position.entry_px * (1.0 - pct)
+    def _latch_live_exit(
+        self, position: Position, reason: str, now_ms: int
+    ) -> None:
+        """Record a latched live exit trigger so retries survive a rebound."""
+        if position.exit_trigger_ts is not None:
+            return
+        position.exit_trigger_ts = now_ms
+        position.exit_trigger_reason = reason
+        try:
+            self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - exit must still proceed
+            LOGGER.warning(
+                "live exit trigger persist failed for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
+        LOGGER.warning(
+            "live exit trigger %s for %s px=%.9g entry=%.9g stop_loss=%.2f%%",
+            reason,
+            position.mint,
+            position.last_px,
+            position.entry_px,
+            self.config.live_stop_loss_pct * 100.0,
+        )
+    def _schedule_startup_live_exits(self, now_ms: int) -> None:
+        """Schedule live exits due at startup.
+
+        A latched exit trigger (for example a stop-loss persisted before a
+        crash) must still run even if the horizon has not elapsed. Otherwise
+        only positions whose horizon already passed are scheduled.
+        """
+        for position in list(self.positions.values()):
+            if position.exit_trigger_ts is not None:
+                self._schedule_live_close(
+                    position,
+                    reason=position.exit_trigger_reason or "horizon",
+                )
+            elif position.entry_ts + self.config.horizon_ms <= now_ms:
+                self._schedule_live_close(position)
+    def _schedule_live_close(
+        self, position: Position, reason: str = "horizon"
+    ) -> None:
         """Schedule a bounded live exit attempt when due and not already in flight."""
         if position.mint in self._live_close_tasks:
             return
@@ -1123,7 +1179,7 @@ class LiveExecutionMixin:
         ):
             return
         self._live_close_tasks.add(position.mint)
-        task = asyncio.create_task(self._close_live(position))
+        task = asyncio.create_task(self._close_live(position, reason=reason))
         self._live_close_handles.add(task)
 
         def _done(_task: asyncio.Task[None], mint: str = position.mint) -> None:

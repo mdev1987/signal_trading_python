@@ -68,6 +68,7 @@ from execution_simulator import (
 
 from stream_lane.constants import (
     CANARY_V8,
+    CANARY_V8_PRINTCAP10,
     DEFAULT_POOLS,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
@@ -155,11 +156,13 @@ def build_parser(
     )
     parser.add_argument(
         "--preset",
-        choices=("canary-v8",),
+        choices=("canary-v8", "canary-v8-printcap10"),
         default=None,
         help=(
-            "apply a frozen launch configuration; canary-v8 sets the "
-            "preregistered live-canary limits and still requires --execute"
+            "apply a frozen launch configuration; canary-v8 is the original "
+            "frozen live canary and canary-v8-printcap10 is the new "
+            "pre-registered canary with the 10 SOL print cap, ATA reclaim and "
+            "live-only risk controls; both require --execute"
         ),
     )
     parser.add_argument(
@@ -380,6 +383,24 @@ def build_parser(
         help="ceiling on priority fee + Jito tip + network fee per trade",
     )
     parser.add_argument(
+        "--live-stop-loss-pct",
+        type=float,
+        default=0.0,
+        help=(
+            "live-only: exit when a fresh feed mark is at least this fraction "
+            "below the executed entry price (0 = off)"
+        ),
+    )
+    parser.add_argument(
+        "--live-max-entry-premium-pct",
+        type=float,
+        default=0.0,
+        help=(
+            "live-only: reject a buy quote priced more than this fraction "
+            "above the signal print (0 = off)"
+        ),
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -397,6 +418,12 @@ def build_parser(
     return parser
 
 
+PRESETS: dict[str, dict[str, Any]] = {
+    "canary-v8": CANARY_V8,
+    "canary-v8-printcap10": CANARY_V8_PRINTCAP10,
+}
+
+
 def apply_preset(args: argparse.Namespace) -> None:
     """Overwrite strategy flags with a frozen preset.
 
@@ -404,20 +431,24 @@ def apply_preset(args: argparse.Namespace) -> None:
     preset that changes the experiment still refuses the default run directory
     and a strategy-mismatched state file at load time.
     """
-    if args.preset != "canary-v8":
+    preset = PRESETS.get(args.preset or "")
+    if preset is None:
         return
-    for key, value in CANARY_V8.items():
+    preset_name = args.preset
+    for key, value in preset.items():
         setattr(args, key, value)
     if args.run_dir == Path("output/paper/stream_migrate_v1"):
-        raise SystemExit("--preset canary-v8 requires an explicit --run-dir")
+        raise SystemExit(
+            f"--preset {preset_name} requires an explicit --run-dir"
+        )
     if args.live_priority_fee_lamports is None:
         raise SystemExit(
-            "--preset canary-v8 requires an explicit "
+            f"--preset {preset_name} requires an explicit "
             "--live-priority-fee-lamports; no default is assumed"
         )
     if args.live_jito_tip_lamports is None:
         raise SystemExit(
-            "--preset canary-v8 requires an explicit "
+            f"--preset {preset_name} requires an explicit "
             "--live-jito-tip-lamports (use 0 for no tip)"
         )
 
@@ -482,6 +513,8 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         live_wallet_drift_sol=args.live_wallet_drift_sol,
         live_reconcile_interval_s=args.live_reconcile_interval_s,
         live_max_fee_sol=args.live_max_fee_sol,
+        live_stop_loss_pct=args.live_stop_loss_pct,
+        live_max_entry_premium_pct=args.live_max_entry_premium_pct,
     )
     return config
 
@@ -579,6 +612,10 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--live-stop-close-s must be positive")
         if args.live_max_fee_sol <= 0:
             raise SystemExit("--live-max-fee-sol must be positive")
+        if not 0.0 <= args.live_stop_loss_pct < 1.0:
+            raise SystemExit("--live-stop-loss-pct must be in [0, 1)")
+        if args.live_max_entry_premium_pct < 0.0:
+            raise SystemExit("--live-max-entry-premium-pct must be >= 0")
         # Resolve the same way the executor will: CLI flags win, otherwise
         # LIVE_PRIORITY_FEE_LAMPORTS / LIVE_JITO_TIP_LAMPORTS from .env apply.
         # Validating raw argparse values would let an environment fee exceed

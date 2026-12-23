@@ -11,6 +11,8 @@ _DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
 _REASON_LABELS = {
     "horizon": ("⏰", "Horizon mark"),
     "write_off": ("⚠️", "Stale mark · write-off"),
+    "stop_loss": ("🛑", "Stop loss"),
+    "stop": ("🔌", "Shutdown"),
     "resume_expired": ("♻️", "Resumed · window expired"),
     "shutdown": ("🔌", "Shutdown"),
 }

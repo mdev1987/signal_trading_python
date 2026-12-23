@@ -135,6 +135,14 @@ class LaneConfig:
     # Hard ceiling on priority fee + Jito tip + network fee per transaction.
     # The canary pins it to 2.5 % of its 0.1 SOL notional.
     live_max_fee_sol: float = 0.01
+    # Live-only tail risk controls, off by default so paper/replay and the
+    # frozen canary are unchanged. ``live_stop_loss_pct`` exits a live position
+    # early when a fresh feed mark is at least this fraction below the executed
+    # entry price; the trigger is latched and retried like a horizon exit.
+    # ``live_max_entry_premium_pct`` rejects a live buy quote priced more than
+    # this fraction above the signal print (0 disables the asymmetric guard).
+    live_stop_loss_pct: float = 0.0
+    live_max_entry_premium_pct: float = 0.0
     # Console status block cadence in seconds (0 disables). It only prints;
     # it never affects entries, exits or the sample.
     status_every_s: float = 300.0
@@ -252,6 +260,10 @@ class Position:
     entry_fill_ratio: float | None = None
     exit_attempts: int = 0
     exit_last_attempt_ms: int = 0
+    # Once a live exit trigger fires (for example the stop-loss), latch it so
+    # a rebound print cannot cancel exit retries after a failed sale.
+    exit_trigger_ts: int | None = None
+    exit_trigger_reason: str | None = None
     # One operator alert when a live exit keeps failing; the position stays on
     # the book and is retried, so this is a nudge, not a state change.
     exit_alerted: bool = False

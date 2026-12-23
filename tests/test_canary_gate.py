@@ -51,6 +51,8 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertEqual(config.live_max_fee_sol, 0.0025)
         self.assertEqual(config.live_stop_close_s, 30.0)
         self.assertFalse(config.live_reclaim_ata_rent)
+        self.assertEqual(config.live_stop_loss_pct, 0.0)
+        self.assertEqual(config.live_max_entry_premium_pct, 0.0)
         self.assertEqual(config.live_priority_fee_lamports, 2000)
         self.assertEqual(config.live_jito_tip_lamports, 10000)
 
@@ -58,6 +60,51 @@ class CanaryPresetTests(unittest.TestCase):
         """The canary preset refuses to invent priority/Jito fees."""
         args = lane.build_parser({}).parse_args(
             ["--preset", "canary-v8", "--execute", "--run-dir", "/tmp/canary-run-test"]
+        )
+        with self.assertRaises(SystemExit):
+            lane.apply_preset(args)
+
+    def test_printcap10_preset_matches_preregistration(self) -> None:
+        """The new preset inherits canary-v8 except the four risk changes."""
+        env = {
+            "LIVE_PRIORITY_FEE_LAMPORTS": "2000",
+            "LIVE_JITO_TIP_LAMPORTS": "0",
+        }
+        args = lane.build_parser(env).parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10",
+                "--execute",
+                "--run-dir",
+                "/tmp/canary-printcap10-test",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        lane.apply_preset(args)
+        config = lane.lane_config_from_args(args)
+        self.assertEqual(config.mode, "live")
+        self.assertEqual(config.max_first_print_sol, 10.0)
+        self.assertTrue(config.live_reclaim_ata_rent)
+        self.assertEqual(config.live_stop_loss_pct, 0.40)
+        self.assertEqual(config.live_max_entry_premium_pct, 0.50)
+        self.assertEqual(config.entry_impact_source, "price")
+        self.assertEqual(config.live_max_fee_sol, 0.0025)
+        self.assertEqual(config.live_max_notional_sol, 0.1)
+        self.assertEqual(config.live_max_daily_loss_sol, 0.15)
+        self.assertEqual(config.max_open, 1)
+
+    def test_printcap10_preset_requires_explicit_fee_flags(self) -> None:
+        args = lane.build_parser({}).parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10",
+                "--execute",
+                "--run-dir",
+                "/tmp/canary-printcap10-test",
+            ]
         )
         with self.assertRaises(SystemExit):
             lane.apply_preset(args)

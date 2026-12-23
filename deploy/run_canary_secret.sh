@@ -8,8 +8,9 @@
 # group/world-readable file fails closed before the lane starts.
 #
 # This wrapper only supplies SOLANA_KEY_PASSWORD. LIVE_TRADING_ENABLED=1,
-# --mode live --execute, --preset canary-v8 and all strategy flags stay explicit
-# in oxfile.canary.toml / the operator command.
+# --mode live --execute, the selected pre-registered --preset and all strategy
+# flags stay explicit in the operator's oxfile (oxfile.canary.toml for
+# canary-v8, oxfile.canary.printcap10.toml for canary-v8-printcap10) or command.
 
 set -euo pipefail
 

@@ -898,6 +898,10 @@ class PersistenceMixin:
                     "live_slippage_bps": self.config.live_slippage_bps,
                     "live_max_slippage_bps": self.config.live_max_slippage_bps,
                     "live_max_fee_sol": self.config.live_max_fee_sol,
+                    "live_stop_loss_pct": self.config.live_stop_loss_pct,
+                    "live_max_entry_premium_pct": (
+                        self.config.live_max_entry_premium_pct
+                    ),
                 },
                 "stats": self.stats(),
                 "updated_at": int(time.time() * 1000),

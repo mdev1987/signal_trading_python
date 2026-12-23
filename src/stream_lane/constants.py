@@ -59,6 +59,10 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
     "live_reconcile_interval_s",
     "live_max_fee_sol",
     "entry_impact_source",
+    # Live-only risk controls. 0 disables each, so the frozen canary keeps
+    # its original semantics; a new preset can pin explicit values.
+    "live_stop_loss_pct",
+    "live_max_entry_premium_pct",
 )
 
 
@@ -124,4 +128,27 @@ CANARY_V8: dict[str, Any] = {
     "live_wallet_drift_sol": 0.05,
     "live_reconcile_interval_s": 300.0,
     "live_max_fee_sol": 0.0025,
+    # Pinned off: the frozen canary keeps its original exit and entry-guard
+    # semantics. A changed live rule requires a new preset and run directory.
+    "live_stop_loss_pct": 0.0,
+    "live_max_entry_premium_pct": 0.0,
+}
+
+
+# v8-printcap10 live canary preset. New pre-registration, new run directory;
+# this is not a retune of CANARY_V8 (which has closed live trades and stays
+# frozen). It restores the strategy's 10 SOL first-print cap, enables ATA rent
+# reclaim after a full exit, and adds live-only tail controls that were absent
+# from the first canary:
+#   - stop-loss at -40% on a fresh feed mark (latched; live only)
+#   - asymmetric entry guard: reject a buy quote > 50% above the signal print
+#     before the existing 3x price-gap / slippage ladder checks.
+# Everything else inherits CANARY_V8 unchanged. See
+# docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md.
+CANARY_V8_PRINTCAP10: dict[str, Any] = {
+    **CANARY_V8,
+    "max_first_print_sol": 10.0,
+    "live_reclaim_ata_rent": True,
+    "live_stop_loss_pct": 0.40,
+    "live_max_entry_premium_pct": 0.50,
 }

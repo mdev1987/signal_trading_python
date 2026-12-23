@@ -1,0 +1,46 @@
+version = 1
+
+# Pre-registered v8-printcap10 live canary (canary02) definition — DO NOT
+# apply/start until the activation gates in README.md and
+# docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md are satisfied AND the
+# operator explicitly approves a restart.
+#
+# Separate app name and run directory from both the paper lane and the frozen
+# canary01:
+#   stream-migrate-canary-printcap10
+#   output/live/stream_migrate_v8_printcap10_canary02
+#
+# The canary-v8-printcap10 preset pins the v8-printcap10 10 SOL first-print
+# cap, 0.1 SOL stake, max_open=1, price-gap impact source,
+# entry_impact_fallback=false, fee cap 0.0025 SOL, ATA rent reclaim on,
+# live close retry/stop rules, a -40% latched live-only stop-loss and a +50%
+# live-only entry quote premium cap. Explicit priority fee and Jito tip are
+# supplied here and frozen in the run fingerprint.
+# LIVE_TRADING_ENABLED=1 is required in addition to --mode live --execute.
+# A dedicated small wallet and SOLANA_RPC_URL must be configured. The command
+# runs deploy/run_canary_secret.sh, which reads SOLANA_KEY_PASSWORD from
+# ~/.config/signals_trading/canary.keypass (0600/0400, outside Git and .env)
+# and fails closed if the secret is missing or unsafe.
+#
+# The paper lane must stay stopped while this canary runs on the same host:
+# both would share the PumpAPI websocket and double the Jupiter quote load.
+# The first live trade must be placed manually by the operator after reviewing
+# the paper comparator and confirming the stop/kill switch works.
+
+[[apps]]
+name = "stream-migrate-canary-printcap10"
+command = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone/deploy/run_canary_secret.sh --mode live --execute --preset canary-v8-printcap10 --live-priority-fee-lamports 2000 --live-jito-tip-lamports 10000 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/live/stream_migrate_v8_printcap10_canary02"
+cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
+restart_policy = "always"
+max_restarts = 100
+crash_restart_limit = 5
+restart_delay_secs = 10
+stop_signal = "SIGTERM"
+stop_timeout_secs = 45
+unified_logs = true
+
+[apps.env]
+PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/mdev"
+PYTHONUNBUFFERED = "1"
+LIVE_TRADING_ENABLED = "1"

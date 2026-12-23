@@ -11,8 +11,8 @@ Source of truth: the deployed paper lane on the VPS (`stream-migrate`), which tr
   - abandons a first buy below `LANE_MIN_FIRST_PRINT_SOL` (0.5 SOL),
   - abandons a first buy at or above `LANE_MAX_FIRST_PRINT_SOL` (10 SOL),
   - requires a Jupiter entry quote (paper) or prepares, guards, signs and broadcasts one (live).
-- **Quote guards:** impact ceiling 25% (paper; fallback to direct pump-amm model enabled), symmetric price-gap guard 3×, slippage ladder 50..1000 bps, up to eight outer entry attempts, `quote_not_ready` retry threshold 8.
-- **Exit:** at `LANE_HORIZON_S` (30 s), paper marks at the last print at/before the deadline (stale print = −100% write-off); live prepares and executes a real sell of the exact token amount, retrying separately while the position remains open.
+- **Quote guards:** impact ceiling 25% (paper; fallback to direct pump-amm model enabled), symmetric price-gap guard 3×, slippage ladder 50..1000 bps, up to eight outer entry attempts, `quote_not_ready` retry threshold 8. Live mode adds an optional asymmetric entry-premium ceiling (`--live-max-entry-premium-pct`, `0` off): a buy quote priced above the signal print by more than the configured premium is rejected with `entry_quote_premium_cap` before the price-gap check. Paper/replay ignore it.
+- **Exit:** at `LANE_HORIZON_S` (30 s), paper marks at the last print at/before the deadline (stale print = −100% write-off); live prepares and executes a real sell of the exact token amount, retrying separately while the position remains open. Live mode also supports an optional stop-loss (`--live-stop-loss-pct`, `0` off): a fresh feed mark at or below `entry_px × (1 − pct)` latches an early exit (persisted as `exit_trigger_ts`/`exit_trigger_reason`) and keeps retrying until sold, so a rebound cannot cancel it. Stale marks never trigger it, and paper/replay ignore it.
 - **Costs:** paper model uses 1.25% per side; live PnL uses actual on-chain fill amounts, fees, Jito tip and token-account rent.
 - **Filter snapshots:** RugCheck, Helius `getAsset`, and optionally CabalSpy are recorded to `filters.jsonl` for qualifying migrations, before liquidity/pause gates. They never gate entries.
 
@@ -58,7 +58,8 @@ README.md
 pyproject.toml
 uv.lock                     # pinned dependency resolution (including dev tools)
 oxfile.toml                 # paper app definition for oxmgr
-oxfile.canary.toml          # pre-registered live-canary definition (not approved/started)
+oxfile.canary.toml          # frozen canary-v8 definition (not approved/started)
+oxfile.canary.printcap10.toml # pre-registered canary-v8-printcap10 definition (not approved/started)
 ```
 
 ## Event pipeline and feed safety
@@ -242,6 +243,7 @@ The live path is `prepare unsigned order → run entry guards → sign locally �
 - Wallet drift reconciliation: `LANE_LIVE_RECONCILE_INTERVAL_S`, `LANE_LIVE_WALLET_DRIFT_SOL`.
 - On `SIGTERM`, open live positions can be closed within `LANE_LIVE_STOP_CLOSE_S` (configurable via `LANE_LIVE_CLOSE_ON_STOP`), and unsold positions remain persisted for operator reconciliation.
 - After a full exit, empty token accounts can be closed to reclaim ATA rent (`LANE_LIVE_RECLAIM_ATA_RENT=1`).
+- Live-only tail controls (off by default, ignored by paper/replay): `LANE_LIVE_STOP_LOSS_PCT` exits on a fresh mark at `≤ entry × (1 − pct)` with a persisted retry latch; `LANE_LIVE_MAX_ENTRY_PREMIUM_PCT` rejects a buy route priced more than the premium above the signal print (`entry_quote_premium_cap`). Both are frozen into the live strategy fingerprint and `summary.json`.
 - Ambiguous broadcasts are reconciled from confirmed on-chain transaction deltas; unresolved entries block new entries instead of retrying blindly.
 
 **Safety:** this project can sign and broadcast Solana transactions when live mode is explicitly armed. Never commit `.env`, never put a wallet key in a shell command, and test with a small dedicated wallet first.
@@ -257,13 +259,26 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `LANE_NOTIFY=1`).
 
 ## Canary gate readiness
 
-The standalone project includes the pre-registered v8 live-canary preset and a
-separate oxmgr definition (`oxfile.canary.toml`). It is **pre-registered only**:
-it is **not approved for launch**, **not armed** and **not started** by the
-paper deployment. Complete validation and the activation checklist below
-before considering any live canary.
+The standalone project includes two pre-registered live-canary presets with
+separate oxmgr definitions:
 
-The canary preset pins:
+- `oxfile.canary.toml` / `--preset canary-v8`: the original frozen canary
+  (`stream-migrate-canary`, run directory
+  `output/live/stream_migrate_v8_printcap10_canary01`). Its first four closed
+  live trades were all losses, and it was stopped by the operator. It remains
+  frozen and must not be edited or restarted without explicit approval.
+- `oxfile.canary.printcap10.toml` / `--preset canary-v8-printcap10`: the new
+  pre-registration (`stream-migrate-canary-printcap10`, run directory
+  `output/live/stream_migrate_v8_printcap10_canary02`), documented in the
+  research repository at `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md`.
+
+Both are **pre-registered only**: **not approved for launch**, **not armed**
+and **not started** by the paper deployment. Complete validation and the
+activation checklist below before considering any live canary. The paper lane
+must stay stopped while a canary runs on this host: both would share the
+PumpAPI websocket and double the Jupiter quote load.
+
+The frozen `canary-v8` preset pins:
 
 | item | value |
 |---|---|
@@ -277,11 +292,32 @@ The canary preset pins:
 | fee ceiling | `0.0025 SOL` (priority + Jito + network) |
 | close rules | retry 5 s, alert after 12 attempts, close-on-stop on, 30 s stop deadline |
 | ATA rent reclaim | off in canary preset |
+| live tail controls | stop-loss off (`0.0`), entry premium cap off (`0.0`) |
 | files | separate live run directory, guaranteed by separate app name |
+
+The new `canary-v8-printcap10` preset inherits every `canary-v8` value except:
+
+| item | value |
+|---|---|
+| app / run directory | `stream-migrate-canary-printcap10` / `output/live/stream_migrate_v8_printcap10_canary02` |
+| first-print cap | first qualifying BUY `≥10 SOL` abandoned (`max_first_print_sol=10.0`) |
+| ATA rent reclaim | on (`live_reclaim_ata_rent=True`) |
+| live stop-loss | `-40%` on a fresh mark, latched and retried (`live_stop_loss_pct=0.40`) |
+| live entry premium cap | rejects buy quote `> +50%` over signal print (`live_max_entry_premium_pct=0.50`) |
+| files | new fingerprint/run directory; never pooled with `canary01` or paper |
+
+These two live controls are tail-risk guardrails, not a proven edge claim: the
+exit-policy and v9 stop studies rejected hard stops as edge-improving. In
+particular `-40%` is below the worst observed `canary01` return (`-32.3%`), so
+it targets catastrophic marks rather than those four ordinary losses. Both
+controls are off in paper/replay and frozen in the live fingerprint; changing
+them requires a new preset and new pre-registration.
 
 ### Canary secret launcher
 
-`oxfile.canary.toml` launches the lane through `deploy/run_canary_secret.sh`.
+Both oxmgr definitions (`oxfile.canary.toml` and
+`oxfile.canary.printcap10.toml`) launch the lane through
+`deploy/run_canary_secret.sh`.
 The wrapper reads `SOLANA_KEY_PASSWORD` from
 `~/.config/signals_trading/canary.keypass` (override with
 `SIGNALS_TRADING_CANARY_KEYPASS_FILE`), outside Git and `.env`. It fails closed
@@ -295,30 +331,45 @@ history):
 bash -c 'install -d -m 700 "$HOME/.config/signals_trading"; install -m 600 /dev/null "$HOME/.config/signals_trading/canary.keypass"; read -rsp "Canary key password: " pw; echo; printf "%s" "$pw" > "$HOME/.config/signals_trading/canary.keypass"; unset pw'
 ```
 
-Never put the password in `.env`, `oxfile.canary.toml`, Git, or a command-line
+Never put the password in `.env`, `oxfile.canary*.toml`, Git, or a command-line
 argument.
 
-Activation checklist (all required before real funds are used):
+Activation checklist (all required before real funds are used, for either
+preset; new live rules require the new `canary-v8-printcap10` preset and
+run directory):
 
-- [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total).
+- [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total);
+      for `canary-v8-printcap10` use a fresh run directory, never reuse
+      `stream_migrate_v8_printcap10_canary01`.
 - [ ] `SOLANA_RPC_URL` and wallet key configured; prefer the encrypted
       `SOLANA_PRIVATE_KEY_ENC` envelope with `SOLANA_KEY_PASSWORD` supplied by
       a secret launcher/environment (never stored in `.env` or Git).
-- [ ] Canary app environment explicitly sets `LIVE_TRADING_ENABLED=1` (the
-      included `oxfile.canary.toml` does this) and starts with
-      `--mode live --execute --preset canary-v8`.
+- [ ] Canary app environment explicitly sets `LIVE_TRADING_ENABLED=1` (only
+      the selected `oxfile.canary*.toml` does this; the paper `.env` stays
+      `LIVE_TRADING_ENABLED=0`) and starts with `--mode live --execute` and
+      the matching preset (`--preset canary-v8` or
+      `--preset canary-v8-printcap10`).
+- [ ] The paper lane is stopped on this host while the canary runs, so the two
+      lanes do not share the PumpAPI websocket or double Jupiter quote load.
 - [ ] Operator records the paper comparator before launch:
       `python3 src/v8_regime_monitor.py` is not part of this standalone project;
       record `summary.json`/`trades.jsonl` metrics manually or via the deployed
       monitor.
-- [ ] Operator verifies the kill switch (`oxmgr stop stream-migrate-canary`) and
+- [ ] Operator verifies the kill switch (`oxmgr stop <canary app name>`) and
       places the **first live trade manually**, checking the signature on-chain.
 - [ ] Named operator watches the first session; stop rules from
-      `docs/V8_LIVE_CANARY_PREREGISTRATION.md` apply (≥95% confirmations,
-      zero unknown broadcasts, latency p90 ≤500 ms, 15/30-trade PnL/haircut
-      gates, daily loss cap stops new entries).
+      `docs/V8_LIVE_CANARY_PREREGISTRATION.md` (and
+      `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md` for the new preset)
+      apply (≥95% confirmations, zero unknown broadcasts, latency p90
+      ≤500 ms, 15/30-trade PnL/haircut gates, daily loss cap stops new
+      entries).
 - [ ] Never run the paper and canary apps against the same run directory; the
-      canary must use its own directory and app.
+      canary must use its own directory and app. Changing live rules requires
+      a new pre-registration and run directory, never an edit to a live
+      sample.
+- [ ] The original `canary-v8` run directory `..._canary01` predates the two
+      new live-fingerprint keys; do not resume it with the updated code
+      without an explicit audit, and do not edit its frozen rules.
 
 Verify the preset/gates locally before any launch consideration:
 
@@ -326,12 +377,19 @@ Verify the preset/gates locally before any launch consideration:
 uv run pytest -q
 ```
 
-Then, only when the checklist is complete and the operator is ready:
+Then, only when the checklist is complete, the operator has explicitly
+approved a restart, and the matching pre-registration is committed:
 
 ```bash
+# Original frozen preset (still not approved to restart):
 oxmgr validate oxfile.canary.toml
 oxmgr apply oxfile.canary.toml
 oxmgr status stream-migrate-canary
+
+# New canary-v8-printcap10 preset (new app and run directory):
+oxmgr validate oxfile.canary.printcap10.toml
+oxmgr apply oxfile.canary.printcap10.toml
+oxmgr status stream-migrate-canary-printcap10
 ```
 
 The canary would run with real funds when armed. Keep

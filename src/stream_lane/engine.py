@@ -931,9 +931,16 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                     )
         gap = self.config.max_entry_price_gap
         quote_px = row.get("price_sol")
-        if gap > 0 and quote_px and entry_px > 0:
+        premium = self.config.live_max_entry_premium_pct
+        premium_guard = self.config.mode == "live" and premium > 0
+        if quote_px and entry_px > 0 and (gap > 0 or premium_guard):
             ratio = quote_px / entry_px
-            if ratio > gap or ratio * gap < 1.0:
+            # Live-only asymmetric entry cap. A live route may not pay more
+            # than the configured premium over the signal print, even while
+            # the wider symmetric 3x gap guard is still inside its band.
+            if premium_guard and ratio > 1.0 + premium:
+                return "entry_quote_premium_cap"
+            if gap > 0 and (ratio > gap or ratio * gap < 1.0):
                 return "entry_quote_price_gap"
         return None
     def _open(
@@ -1159,10 +1166,19 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         """Close due paper positions or schedule due live exits at horizon."""
         for position in list(self.positions.values()):
             deadline = position.entry_ts + self.config.horizon_ms
-            if now_ms < deadline:
-                continue
             if self.config.mode == "live":
-                self._schedule_live_close(position)
+                reason: str | None = None
+                if position.exit_trigger_ts is not None:
+                    reason = position.exit_trigger_reason or "horizon"
+                elif self._live_stop_loss_due(position, now_ms):
+                    reason = "stop_loss"
+                    self._latch_live_exit(position, reason, now_ms)
+                elif now_ms >= deadline:
+                    reason = "horizon"
+                if reason is not None:
+                    self._schedule_live_close(position, reason=reason)
+                continue
+            if now_ms < deadline:
                 continue
             exit_px = pick_exit_price(
                 self.prints.get(position.mint, ()),
@@ -1314,6 +1330,22 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             c.quote_slippage_bps,
             c.quote_max_slippage_bps,
         )
+        if c.mode == "live" and (
+            c.live_stop_loss_pct > 0 or c.live_max_entry_premium_pct > 0
+        ):
+            LOGGER.info(
+                "  risk      stop-loss %s | entry premium cap %s",
+                (
+                    f"-{c.live_stop_loss_pct * 100:.0f}%"
+                    if c.live_stop_loss_pct > 0
+                    else "off"
+                ),
+                (
+                    f"+{c.live_max_entry_premium_pct * 100:.0f}%"
+                    if c.live_max_entry_premium_pct > 0
+                    else "off"
+                ),
+            )
         LOGGER.info("  telegram  %s", "on" if self._notifier_ready else "off")
         LOGGER.info(
             "  entry     quote_not_ready retries %s",
@@ -1504,9 +1536,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                         f"{type(exc).__name__}: {exc}"
                     ) from exc
                 now = int(time.time() * 1000)
-                for position in list(self.positions.values()):
-                    if position.entry_ts + self.config.horizon_ms <= now:
-                        self._schedule_live_close(position)
+                self._schedule_startup_live_exits(now)
                 # A crash can leave a sold mint's ATA open; requeue it.
                 for mint in self._pending_reclaim_mints():
                     self._schedule_live_reclaim(mint, 1.0)
