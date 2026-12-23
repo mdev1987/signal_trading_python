@@ -11,16 +11,17 @@ version = 1
 # entry_impact_fallback=false, fee cap 0.0025 SOL, live close retry/stop rules,
 # and ATA reclaim off. Explicit priority fee and Jito tip are supplied here.
 # LIVE_TRADING_ENABLED=1 is required in addition to --mode live --execute.
-# A dedicated small wallet and SOLANA_RPC_URL must be configured; the wallet
-# key password must come from an operator secret launcher/environment
-# (SOLANA_KEY_PASSWORD), never from this file or a committed .env.
+# A dedicated small wallet and SOLANA_RPC_URL must be configured. The command
+# runs deploy/run_canary_secret.sh, which reads SOLANA_KEY_PASSWORD from
+# ~/.config/signals_trading/canary.keypass (0600/0400, outside Git and .env)
+# and fails closed if the secret is missing or unsafe.
 #
 # First live trade must be placed manually by the operator after reviewing
 # the paper comparator and confirming the stop/kill switch works.
 
 [[apps]]
 name = "stream-migrate-canary"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --mode live --execute --preset canary-v8 --live-priority-fee-lamports 2000 --live-jito-tip-lamports 10000 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/live/stream_migrate_v8_printcap10_canary01"
+command = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone/deploy/run_canary_secret.sh --mode live --execute --preset canary-v8 --live-priority-fee-lamports 2000 --live-jito-tip-lamports 10000 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/live/stream_migrate_v8_printcap10_canary01"
 cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
 restart_policy = "always"
 max_restarts = 100

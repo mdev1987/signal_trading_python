@@ -279,6 +279,25 @@ The canary preset pins:
 | ATA rent reclaim | off in canary preset |
 | files | separate live run directory, guaranteed by separate app name |
 
+### Canary secret launcher
+
+`oxfile.canary.toml` launches the lane through `deploy/run_canary_secret.sh`.
+The wrapper reads `SOLANA_KEY_PASSWORD` from
+`~/.config/signals_trading/canary.keypass` (override with
+`SIGNALS_TRADING_CANARY_KEYPASS_FILE`), outside Git and `.env`. It fails closed
+unless the file is a regular, non-symlink file owned by the service user with
+mode `0600` or `0400`, and contains a password of at least 12 characters.
+
+Create the password file interactively (input is not echoed or written to shell
+history):
+
+```bash
+bash -c 'install -d -m 700 "$HOME/.config/signals_trading"; install -m 600 /dev/null "$HOME/.config/signals_trading/canary.keypass"; read -rsp "Canary key password: " pw; echo; printf "%s" "$pw" > "$HOME/.config/signals_trading/canary.keypass"; unset pw'
+```
+
+Never put the password in `.env`, `oxfile.canary.toml`, Git, or a command-line
+argument.
+
 Activation checklist (all required before real funds are used):
 
 - [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total).
