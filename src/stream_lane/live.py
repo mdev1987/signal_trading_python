@@ -1012,7 +1012,14 @@ class LiveExecutionMixin:
         self._notify(
             format_open_message(
                 position,
-                fill.quote.to_dict(),
+                {
+                    "ok": True,
+                    "ms": fill.quote.latency_ms,
+                    "router": fill.quote.router or "jupiter",
+                    "slippage_bps": fill.quote.slippage_bps,
+                    "price_impact_pct": fill.quote.price_impact_pct,
+                    "source": fill.quote.source,
+                },
                 open_count=len(self.positions),
                 max_open=self.config.max_open,
                 balance_before=(

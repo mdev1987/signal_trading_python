@@ -3346,6 +3346,35 @@ class LiveRaceTests(unittest.TestCase):
             )
             self.assertEqual(len(lane.prints[pending.mint]), 1)
 
+    def test_live_open_notification_reports_routed_quote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp)
+            prepared = _prepared_order()
+            fill = _fill_for(prepared)
+            fill.quote = FillQuote(
+                price_sol=prepared.price_sol,
+                source="jupiter_live",
+                in_amount=prepared.in_amount,
+                out_amount=prepared.out_amount,
+                price_impact_pct=-0.4,
+                router="jupiter",
+                latency_ms=120,
+                slippage_bps=50,
+            )
+            messages: list[str] = []
+            lane._notify = lambda text, **kwargs: messages.append(text)  # type: ignore[method-assign]
+            pending = LiveRaceTests._pending()
+            lane._open_live(
+                pending, entry_ts=pending.trigger_ts, entry_px=1e-6, fill=fill
+            )
+            self.assertEqual(len(messages), 1)
+            self.assertIn("✅ routed", messages[0])
+            self.assertIn("120 ms", messages[0])
+            self.assertIn("jupiter", messages[0])
+            self.assertIn("50 bps", messages[0])
+            self.assertIn("impact -0.40%", messages[0])
+            self.assertNotIn("❌ failed", messages[0])
+
     def test_ambiguous_broadcast_reconciles_its_own_signature(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             lane = _live_lane(tmp)
