@@ -495,10 +495,10 @@ class LiveExecutionMixin:
 
         One ``getTransaction`` call yields both. A configured Jito tip is a
         transfer instruction, so ``meta.fee`` does not include it; add it once.
-        Rent is signed: positive when an ATA was created (SOL locked), negative
-        when one was closed (refunded). If the transaction cannot be read, the
-        fee falls back to a best-effort lookup and rent stays unknown rather
-        than being guessed.
+        Rent is signed: positive when a token account was created (SOL
+        locked), negative when one was closed (refunded). If the transaction
+        cannot be read, the fee falls back to a best-effort lookup and rent
+        stays unknown rather than being guessed.
         """
         if self.live is None or not fill.signature:
             return fill

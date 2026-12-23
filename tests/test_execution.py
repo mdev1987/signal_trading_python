@@ -758,6 +758,8 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         fee = await executor.transaction_fee("sig")
         self.assertAlmostEqual(fee or 0.0, 5_000 / 1_000_000_000)
         self.assertIsNone(await executor.transaction_fee(None))
+        options = client.calls[0]["json"]["params"][1]
+        self.assertEqual(options["maxSupportedTransactionVersion"], 1)
 
     async def test_transaction_fee_is_best_effort(self) -> None:
         client = _FakeHttpClient(
@@ -822,6 +824,88 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(float(deltas["sol_delta"]), -0.101)
         self.assertEqual(int(deltas["token_delta"]), 1_000_000)
         self.assertAlmostEqual(float(deltas["fee_sol"]), 0.000005)
+        options = client.calls[0]["json"]["params"][1]
+        self.assertEqual(options["maxSupportedTransactionVersion"], 1)
+
+    async def test_transaction_deltas_counts_every_created_token_account(
+        self,
+    ) -> None:
+        # A Jupiter route can also create token accounts for fee recipients.
+        # The taker funds all of them, so their rent is token-account rent;
+        # only the taker-owned row counts toward the target token delta.
+        from solders.keypair import Keypair
+
+        pubkey = str(Keypair.from_base58_string(TEST_PRIVATE_KEY).pubkey())
+        rent = 767_350
+        fee = 5_000
+        tip = 100_000
+        swap_sol = 20_000_000
+        wallet_pre = 1_000_000_000
+        wallet_post = wallet_pre - swap_sol - fee - tip - 3 * rent
+        result = {
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        {"pubkey": pubkey},
+                        {"pubkey": "pool"},
+                        {"pubkey": "ata-user"},
+                        {"pubkey": "ata-fee-1"},
+                        {"pubkey": "ata-fee-2"},
+                    ]
+                }
+            },
+            "meta": {
+                "err": None,
+                "fee": fee,
+                "preBalances": [wallet_pre, 0, 0, 0, 0],
+                "postBalances": [wallet_post, 0, rent, rent, rent],
+                "preTokenBalances": [],
+                "postTokenBalances": [
+                    {
+                        "mint": "MINT",
+                        "owner": pubkey,
+                        "accountIndex": 2,
+                        "uiTokenAmount": {"amount": "1000000"},
+                    },
+                    {
+                        "mint": "MINT",
+                        "owner": "fee-recipient-1",
+                        "accountIndex": 3,
+                        "uiTokenAmount": {"amount": "55021978"},
+                    },
+                    {
+                        "mint": "MINT",
+                        "owner": "fee-recipient-2",
+                        "accountIndex": 4,
+                        "uiTokenAmount": {"amount": "55021978"},
+                    },
+                ],
+            },
+        }
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"jsonrpc": "2.0", "id": 1, "result": result})]
+        )
+        executor = self.executor(
+            client, rpc_url="https://rpc.invalid", jito_tip_lamports=tip
+        )
+        deltas = await executor.transaction_deltas("sig", "MINT")
+        assert deltas is not None
+        self.assertEqual(int(deltas["token_delta"]), 1_000_000)
+        self.assertTrue(bool(deltas["rent_known"]))
+        self.assertAlmostEqual(
+            float(deltas["rent_sol"]), (3 * rent) / 1_000_000_000
+        )
+        self.assertAlmostEqual(float(deltas["fee_sol"]), fee / 1_000_000_000)
+        self.assertAlmostEqual(float(deltas["tip_sol"]), tip / 1_000_000_000)
+        self.assertAlmostEqual(float(deltas["sol_delta"]), -0.02240705)
+        # Removing fee, tip and all token-account rent leaves the swap value.
+        self.assertAlmostEqual(
+            -float(deltas["sol_delta"])
+            - float(deltas["fee_sol"])
+            - float(deltas["tip_sol"])
+            - float(deltas["rent_sol"]),
+            0.02,
+        )
 
     async def test_transaction_deltas_reports_a_created_token_account(self) -> None:
         from solders.keypair import Keypair

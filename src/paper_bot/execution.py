@@ -57,6 +57,10 @@ ATA_RENT_SOL = 0.00203928
 # Base cluster fee for a swap, excluding the priority fee. Used only for the
 # balance preflight; the executed fee is read from ``meta.fee``.
 NETWORK_FEE_SOL = 0.000005
+# Jupiter /order builds version 1 transactions. Solana RPC transaction reads
+# must accept version 1 as well as legacy/version 0 transactions or they fail
+# with a client version error after the swap has already confirmed.
+RPC_MAX_SUPPORTED_TRANSACTION_VERSION = 1
 
 # Marks the live path in logs and reports without exposing key material.
 LIVE_QUOTE_SOURCE = "jupiter_live"
@@ -194,9 +198,10 @@ class LiveFill:
     latency_ms: int | None = None
     fee_sol: float = 0.0
     fee_known: bool = False
-    # Signed wallet lamport movement from token-account rent: positive when an
-    # ATA was created (SOL locked), negative when one was closed (refunded).
-    # Rent is not trading PnL; the wallet ledger tracks it separately.
+    # Signed wallet lamport movement from token-account rent: positive when a
+    # token account was created (SOL locked), negative when one was closed
+    # (refunded). Rent is not trading PnL; the wallet ledger tracks it
+    # separately.
     rent_sol: float = 0.0
     rent_known: bool = False
     confirmed_at_ms: int | None = None
@@ -1227,7 +1232,9 @@ class LiveSolanaExecutor:
                     {
                         "encoding": "jsonParsed",
                         "commitment": "confirmed",
-                        "maxSupportedTransactionVersion": 0,
+                        "maxSupportedTransactionVersion": (
+                            RPC_MAX_SUPPORTED_TRANSACTION_VERSION
+                        ),
                     },
                 ],
             )
@@ -1315,7 +1322,9 @@ class LiveSolanaExecutor:
                     {
                         "encoding": "jsonParsed",
                         "commitment": "confirmed",
-                        "maxSupportedTransactionVersion": 0,
+                        "maxSupportedTransactionVersion": (
+                            RPC_MAX_SUPPORTED_TRANSACTION_VERSION
+                        ),
                     },
                 ],
             )
@@ -1375,7 +1384,9 @@ class LiveSolanaExecutor:
                     {
                         "encoding": "jsonParsed",
                         "commitment": "confirmed",
-                        "maxSupportedTransactionVersion": 0,
+                        "maxSupportedTransactionVersion": (
+                            RPC_MAX_SUPPORTED_TRANSACTION_VERSION
+                        ),
                     },
                 ],
             )
@@ -1419,15 +1430,25 @@ class LiveSolanaExecutor:
             return None
 
         def token_accounts(rows: object) -> tuple[int, set[int]] | None:
-            """Sum token balances and collect account indices for matching rows."""
+            """Sum the taker's target-mint tokens and collect token-account indices.
+
+            Every token-account row contributes its account index, including
+            accounts owned by fee recipients or intermediate routes: the taker
+            pays to create any token account that appears in a Jupiter swap.
+            Only target-mint rows owned by the taker contribute to the token
+            balance delta.
+            """
             if not isinstance(rows, list):
                 return None
             total = 0
             indices: set[int] = set()
             for row in rows:
-                if not isinstance(row, dict) or row.get("mint") != mint:
+                if not isinstance(row, dict):
                     continue
-                if row.get("owner") != pubkey:
+                index = row.get("accountIndex")
+                if isinstance(index, int):
+                    indices.add(index)
+                if row.get("mint") != mint or row.get("owner") != pubkey:
                     continue
                 try:
                     total += int(
@@ -1435,9 +1456,6 @@ class LiveSolanaExecutor:
                     )
                 except (KeyError, TypeError, ValueError):
                     return None
-                index = row.get("accountIndex")
-                if isinstance(index, int):
-                    indices.add(index)
             return total, indices
 
         pre = token_accounts(meta.get("preTokenBalances"))
@@ -1451,9 +1469,11 @@ class LiveSolanaExecutor:
             return None
         # Rent is the actual lamport movement of token accounts that appeared
         # or disappeared in this transaction, read from the account balances
-        # rather than assumed. A created ATA locks SOL (positive); a closed one
-        # refunds it (negative). An account that exists both before and after
-        # moved no rent.
+        # rather than assumed. The taker pays for every token account created
+        # by a Jupiter swap, including fee-recipient accounts, so all token
+        # balance rows contribute moved account indices. A created account
+        # locks SOL (positive); a closed one refunds it (negative). An account
+        # that exists both before and after moved no rent.
         pre_balances = meta.get("preBalances")
         post_balances = meta.get("postBalances")
         rent_lamports = 0
