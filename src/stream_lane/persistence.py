@@ -381,6 +381,9 @@ class PersistenceMixin:
         return {
             "live_base_url": config.base_url,
             "live_allowlist": sorted(config.allowlist),
+            "live_exclude_routers": list(config.exclude_routers),
+            "live_exclude_dexes": list(config.exclude_dex_labels),
+            "live_allowed_route_labels": list(config.allowed_route_labels),
             "live_timeout_s": config.timeout_s,
             "live_retries": config.retries,
             "live_signer": signer,

@@ -18,6 +18,7 @@ from .shared import (
     format_close_message,
     format_open_message,
     time,
+    route_plan_summary,
 )
 from .storage import read_jsonl
 
@@ -256,22 +257,33 @@ class LiveExecutionMixin:
                 break
             except LiveExecutionError as exc:
                 rejection = exc.reason
-                # Only an unindexed pool is worth retrying inside the entry
+                # An unindexed pool or a route that still points at the
+                # completed bonding curve can become quotable inside the entry
                 # window. A guard rejection or a terminal order error is
                 # definitive: retrying just burns quotes or stays broken.
-                if exc.reason != "quote_not_ready":
+                if exc.reason not in {
+                    "quote_not_ready",
+                    "quote_no_route",
+                    "live_route_not_migrated",
+                }:
                     break
                 not_ready += 1
                 if not_ready > self.config.entry_quote_not_ready_retries:
                     # v8-firstquote: do not chase a mint the router cannot
                     # quote at the print. The pending is dropped so the next
                     # print cannot restart the loop.
-                    self.skips["entry_quote_not_ready"] += 1
+                    skip_reason = (
+                        "entry_quote_not_ready"
+                        if exc.reason == "quote_not_ready"
+                        else exc.reason
+                    )
+                    self.skips[skip_reason] += 1
                     self.pending.pop(pending.mint, None)
                     self.quote_inflight.discard(pending.mint)
                     LOGGER.info(
-                        "live entry quote not ready for %s; candidate dropped",
+                        "live entry quote not ready for %s (%s); candidate dropped",
                         pending.mint,
+                        exc.reason,
                     )
                     return
             except Exception as exc:  # noqa: BLE001 - a failed quote is a record
@@ -750,6 +762,8 @@ class LiveExecutionMixin:
             "in_amount": prepared.in_amount,
             "out_amount": prepared.out_amount,
             "slippage_bps": prepared.slippage_bps,
+            "router": prepared.router,
+            "route_plan": route_plan_summary(prepared.raw),
             "prepared_at": prepared.quoted_at_ms,
             "at": int(time.time() * 1000),
         }

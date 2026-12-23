@@ -278,13 +278,17 @@ separate oxmgr definitions:
 - `oxfile.canary.printcap10.small.toml` /
   `--preset canary-v8-printcap10-small`: the 0.04 SOL smoke canary
   (`stream-migrate-canary-printcap10-small`, run directory
-  `output/live/stream_migrate_v8_printcap10_canary02_small_v2`), documented at
-  `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md`. It inherits
-  every `canary-v8-printcap10` rule and only changes the stake/max notional to
-  `0.04 SOL` and the entry/exit slippage ladder to `500..1000 bps`. The
-  earlier `..._canary02_small` directory and its `100..200 bps`
-  pre-registration are superseded with zero fills (one on-chain `BuyV2`
-  revert after the printed quote moved 1.45%) and are not reused.
+  `output/live/stream_migrate_v8_printcap10_canary02_small_v3`), documented at
+  `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md`. It inherits
+  every `canary-v8-printcap10` rule, sizes the stake/max notional to
+  `0.04 SOL`, widens the entry/exit slippage ladder to `500..1000 bps`, and
+  adds live route hardening (force Metis, exclude the completed Pump.fun
+  bonding curve and require every signed route hop to be `Pump.fun Amm`). The
+  earlier `..._canary02_small` (v1, `100..200 bps`) and
+  `..._canary02_small_v2` (v2, `500..1000 bps`) directories are superseded
+  with zero fills (v1 `BuyV2` slippage revert; v2 routed through the
+  completed bonding curve and reverted `BondingCurveComplete` 6005) and are
+  not reused.
 
 All three are **pre-registered only** and are never armed or started by the
 paper deployment. Complete validation and the activation checklist below
@@ -332,24 +336,29 @@ The `canary-v8-printcap10-small` preset inherits every
 
 | item | value |
 |---|---|
-| app / run directory | `stream-migrate-canary-printcap10-small` / `output/live/stream_migrate_v8_printcap10_canary02_small_v2` |
+| app / run directory | `stream-migrate-canary-printcap10-small` / `output/live/stream_migrate_v8_printcap10_canary02_small_v3` |
 | stake / live max notional | `0.04 SOL` (`notional_sol=0.04`, `live_max_notional_sol=0.04`) |
 | paper quote slippage ladder | `500..1000 bps` (`quote_slippage_bps=500`, `quote_max_slippage_bps=1000`) |
 | live order slippage ladder | `500..1000 bps` (`live_slippage_bps=500`, `live_max_slippage_bps=1000`) |
-| files | new fingerprint/run directory; never pooled with `canary01`, `canary02`, the v1 small run or paper |
+| live route policy | `excludeRouters=dflow,okx,jupiterz` (Metis only), `excludeDexes=Pump.fun`, every signed hop must be `Pump.fun Amm`; stale routes retried in the entry window |
+| files | new fingerprint/run directory; never pooled with `canary01`, `canary02`, the v1/v2 small runs or paper |
 
 The wider `500..1000 bps` ladder is a small-size execution amendment: the 0.1
 SOL `canary02` app was stopped after two entry attempts failed on-chain with
 `Slippage tolerance exceeded` at the frozen `50..100 bps` ladder before any
-fill was booked, and the first 0.04 SOL small-canary attempt at `100..200 bps`
+fill was booked, and the v1 0.04 SOL small-canary attempt at `100..200 bps`
 reverted after the pump-amm `BuyV2` returned 1.45% fewer tokens than quoted.
-Both attempts produced zero fills and remain journaled in their own run
-directories. The small v2 preset is the smoke test; switching to the 0.1 SOL
-`canary-v8-printcap10` preset later requires the smoke test to pass and
-explicit operator approval. On a definitive failed broadcast the lane now
-reports the real failure reason (for example `live_swap_failed`) in `skips`
-instead of folding it into `entry_quote_unavailable`, and `prepared` intent
-rows record the executed `slippage_bps`.
+The v2 small attempt at `500..1000 bps` was routed by Jupiter/Dflow through
+the completed Pump.fun bonding curve and reverted `BondingCurveComplete`
+(6005) before any swap transfer. All three attempts produced zero fills and
+remain journaled in their own run directories. The v3 small preset adds live
+route hardening and journals `router`/`route_plan` on prepared intents; it is
+the smoke test. Switching to the 0.1 SOL `canary-v8-printcap10` preset later
+requires the smoke test to pass and explicit operator approval. On a
+definitive failed broadcast the lane reports the real failure reason (for
+example `live_swap_failed`) in `skips` instead of folding it into
+`entry_quote_unavailable`, and `prepared` intent rows record the executed
+`slippage_bps`, `router` and validated `route_plan`.
 
 ### Canary secret launcher
 
@@ -380,8 +389,9 @@ new live rules require the new `canary-v8-printcap10-small` smoke preset or the
       use the matching preset's fresh run directory, never reuse
       `stream_migrate_v8_printcap10_canary01` or another preset's directory.
 - [ ] New small canary runs use
-      `stream_migrate_v8_printcap10_canary02_small_v2`; the v1 small directory
-      (`..._canary02_small`) is superseded with zero fills and is not reused.
+      `stream_migrate_v8_printcap10_canary02_small_v3`; the v1/v2 small
+      directories (`..._canary02_small`, `..._canary02_small_v2`) are
+      superseded with zero fills and are not reused.
 - [ ] `SOLANA_RPC_URL` and wallet key configured; prefer the encrypted
       `SOLANA_PRIVATE_KEY_ENC` envelope with `SOLANA_KEY_PASSWORD` supplied by
       a secret launcher/environment (never stored in `.env` or Git).
@@ -402,7 +412,7 @@ new live rules require the new `canary-v8-printcap10-small` smoke preset or the
 - [ ] Named operator watches the first session; stop rules from
       `docs/V8_LIVE_CANARY_PREREGISTRATION.md` (and
       `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md` /
-      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md` for the new
+      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md` for the new
       presets) apply (≥95% confirmations, zero unknown broadcasts, latency p90
       ≤500 ms, 15/30-trade PnL/haircut gates, daily loss cap stops new
       entries).

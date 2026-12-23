@@ -2355,6 +2355,68 @@ class LiveLaneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
 
+    def test_entry_retries_route_not_migrated_until_amm_quotes(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            prepared = _prepared_order()
+
+            class _WaitingRoute(_FakeLiveExecutor):
+                async def prepare_buy(
+                    self, mint: str, notional_sol: float, **_kwargs: object
+                ):
+                    self.prepare_buy_calls.append((mint, notional_sol))
+                    if len(self.prepare_buy_calls) == 1:
+                        raise LiveExecutionError(
+                            "live_route_not_migrated",
+                            "route uses the completed Pump.fun bonding curve",
+                        )
+                    return prepared
+
+            fake = _WaitingRoute(entry=prepared)
+            lane.live = fake  # type: ignore[assignment]
+            now_ms = int(time.time() * 1000)
+            pending = PendingEntry(
+                mint="MINT",
+                trigger_ts=now_ms,
+                expires_ts=now_ms + 5_000,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+            )
+            pending.accepted_ts = now_ms
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertEqual(len(fake.prepare_buy_calls), 2)
+            self.assertIn("MINT", lane.positions)
+            self.assertEqual(lane.skips["live_route_not_migrated"], 0)
+            prepared_row = _intents(tmp)[0]
+            self.assertEqual(prepared_row["event"], "prepared")
+            self.assertEqual(prepared_row["router"], "metis")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_entry_route_not_migrated_exhaustion_reports_reason(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp, entry_quote_not_ready_retries=0)
+            fake = _FakeLiveExecutor(
+                entry=LiveExecutionError(
+                    "live_route_not_migrated",
+                    "route uses the completed Pump.fun bonding curve",
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.skips["live_route_not_migrated"], 1)
+            self.assertEqual(lane.skips["entry_quote_not_ready"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_firstquote_skips_once_in_live_too(self) -> None:
         """The rule is shared with the live path, not a paper-only overlay."""
 
@@ -5097,6 +5159,9 @@ class CanaryPresetTests(unittest.TestCase):
                 "live_max_entry_premium_pct": 0.0,
                 "live_base_url": DEFAULT_BASE_URL,
                 "live_allowlist": [],
+                "live_exclude_routers": ["dflow", "okx", "jupiterz"],
+                "live_exclude_dexes": ["Pump.fun"],
+                "live_allowed_route_labels": ["Pump.fun Amm"],
                 "live_timeout_s": 30.0,
                 "live_retries": 2,
                 "live_signer": None,

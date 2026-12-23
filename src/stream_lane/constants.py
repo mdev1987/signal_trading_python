@@ -164,11 +164,14 @@ CANARY_V8_PRINTCAP10: dict[str, Any] = {
 # 500..1000 bps from the frozen 50..100 bps: the 0.1 SOL canary02 failed two
 # entries on-chain with ``Slippage tolerance exceeded`` at 50 bps, and the
 # first 0.04 SOL attempt at 100 bps landed a pump-amm BuyV2 that returned
-# 1.45% fewer tokens than quoted before the router reverted it. The base
-# tolerance embeds in the signed transaction; ``max`` is the wider fallback
-# route ceiling. This is a small-size amendment only, and the 0.1 SOL preset
-# keeps its pre-registered 50..100 bps ladder.
-# See docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md.
+# 1.45% fewer tokens than quoted before the router reverted it. A v2 attempt
+# at 500..1000 bps was routed by Dflow through the completed Pump.fun bonding
+# curve and reverted with BondingCurveComplete (6005), so live ordering now
+# forces Metis, excludes Pump.fun and only signs a validated Pump.fun Amm
+# route. The base tolerance embeds in the signed transaction; ``max`` is the
+# wider fallback route ceiling. This is a small-size amendment only, and the
+# 0.1 SOL preset keeps its pre-registered 50..100 bps ladder.
+# See docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md.
 CANARY_V8_PRINTCAP10_SMALL: dict[str, Any] = {
     **CANARY_V8_PRINTCAP10,
     "notional_sol": 0.04,

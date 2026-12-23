@@ -161,6 +161,13 @@ class LiveExecutionConfig:
     # Set to 0 to let Jupiter determine fees automatically.
     priority_fee_lamports: int = 0
     jito_tip_lamports: int = 0
+    # This lane trades freshly migrated pump-amm pools. The Pump.fun bonding
+    # curve ("Pump.fun") is already complete at migration and any route through
+    # it reverts with BondingCurveComplete (6005). Only Metis honours
+    # excludeDexes, so force Metis and reject any non-AMM route before signing.
+    exclude_routers: tuple[str, ...] = ("dflow", "okx", "jupiterz")
+    exclude_dex_labels: tuple[str, ...] = ("Pump.fun",)
+    allowed_route_labels: tuple[str, ...] = ("Pump.fun Amm",)
 
     def __post_init__(self) -> None:
         """Validate live execution caps, keys, fees and timeouts."""
@@ -539,6 +546,13 @@ class LiveSolanaExecutor:
         # drops it and retries instead of failing every order.
         if self._v1_supported:
             request["maxSupportedTransactionVersion"] = "1"
+        # Route only through migrated pump-amm liquidity. excludeDexes is a
+        # Metis-only filter, so non-Metis routers are excluded first; the
+        # response route is still validated before anything is signed.
+        if self.config.exclude_routers:
+            request["excludeRouters"] = ",".join(self.config.exclude_routers)
+        if self.config.exclude_dex_labels:
+            request["excludeDexes"] = ",".join(self.config.exclude_dex_labels)
         # Jupiter /order params that improve landing speed and efficiency
         # during volatile pump launches.
         if self.config.priority_fee_lamports > 0:
@@ -698,6 +712,34 @@ class LiveSolanaExecutor:
         except Exception:  # noqa: BLE001 - provenance only, never a trade failure
             return None
 
+    def _validate_route(self, order: dict[str, Any]) -> None:
+        """Reject a quote that is missing, unmigrated or off the pump-amm venue.
+
+        A migrated pump token quotes on the Pump.fun AMM label. Jupiter can
+        still return a stale route through the completed Pump.fun bonding-curve
+        venue ("Pump.fun"), which reverts on-chain (BondingCurveComplete 6005)
+        after fees are spent. Validate every hop before signing.
+        """
+        plan = order.get("routePlan")
+        if not isinstance(plan, list) or not plan:
+            raise LiveExecutionError(
+                "live_route_missing", "order has no routePlan"
+            )
+        allowed = set(self.config.allowed_route_labels)
+        for hop in plan:
+            info = hop.get("swapInfo") if isinstance(hop, dict) else None
+            label = info.get("label") if isinstance(info, dict) else None
+            if label == "Pump.fun":
+                raise LiveExecutionError(
+                    "live_route_not_migrated",
+                    "route uses the completed Pump.fun bonding curve",
+                )
+            if label not in allowed:
+                raise LiveExecutionError(
+                    "live_route_rejected",
+                    f"route venue {label!r} is not allowed for live execution",
+                )
+
     def _prepared_from_order(
         self,
         order: dict[str, Any],
@@ -710,6 +752,7 @@ class LiveSolanaExecutor:
         out_mint: str,
     ) -> PreparedOrder:
         """Validate an order response and build a PreparedOrder with quote metrics."""
+        self._validate_route(order)
         in_raw = self._amount(order, "inAmount", "inputAmount")
         out_raw = self._amount(order, "outAmount", "outputAmount")
         if not in_raw or not out_raw:

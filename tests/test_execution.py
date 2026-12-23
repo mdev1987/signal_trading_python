@@ -191,6 +191,8 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["broadcastFeeType"], "exactFee")
         self.assertEqual(params["maxSupportedTransactionVersion"], "1")
         self.assertIn("taker", params)
+        self.assertEqual(params["excludeRouters"], "dflow,okx,jupiterz")
+        self.assertEqual(params["excludeDexes"], "Pump.fun")
 
     async def test_order_omits_zero_fees(self) -> None:
         client = _FakeHttpClient([_FakeResponse(200, {"transaction": "signed-tx"})])
@@ -354,6 +356,16 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
             "requestId": "rid-1",
             "router": "metis",
             "priceImpactPct": "-0.5",
+            "routePlan": [
+                {
+                    "swapInfo": {
+                        "label": "Pump.fun Amm",
+                        "ammKey": "POOL-1",
+                        "inAmount": "20000000",
+                        "outAmount": "900000000",
+                    }
+                }
+            ],
         }
         payload.update(overrides)
         return _FakeResponse(200, payload)
@@ -370,6 +382,59 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(prepared.price_sol, 0.02 / 900.0)
         self.assertEqual(prepared.request_id, "rid-1")
         self.assertNotIn("transaction", prepared.raw)
+
+    async def test_prepare_rejects_completed_bonding_curve_route(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(
+                    routePlan=[
+                        {
+                            "swapInfo": {
+                                "label": "Pump.fun",
+                                "ammKey": "CURVE",
+                                "inAmount": "20000000",
+                                "outAmount": "900000000",
+                            }
+                        }
+                    ]
+                )
+            ]
+        )
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor.prepare_buy("MINT", 0.02)
+        self.assertEqual(caught.exception.reason, "live_route_not_migrated")
+        self.assertEqual([call["method"] for call in client.calls], ["get"])
+
+    async def test_prepare_rejects_unexpected_route_venue(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(
+                    routePlan=[
+                        {
+                            "swapInfo": {
+                                "label": "Raydium",
+                                "ammKey": "POOL",
+                                "inAmount": "20000000",
+                                "outAmount": "900000000",
+                            }
+                        }
+                    ]
+                )
+            ]
+        )
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor.prepare_buy("MINT", 0.02)
+        self.assertEqual(caught.exception.reason, "live_route_rejected")
+        self.assertEqual([call["method"] for call in client.calls], ["get"])
+
+    async def test_prepare_rejects_missing_route_plan(self) -> None:
+        client = _FakeHttpClient([self.order_response(routePlan=[])])
+        executor = self.executor(client)
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor.prepare_buy("MINT", 0.02)
+        self.assertEqual(caught.exception.reason, "live_route_missing")
 
     async def test_guard_rejection_spends_no_http(self) -> None:
         client = _FakeHttpClient([])
