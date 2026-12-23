@@ -152,3 +152,26 @@ CANARY_V8_PRINTCAP10: dict[str, Any] = {
     "live_stop_loss_pct": 0.40,
     "live_max_entry_premium_pct": 0.50,
 }
+
+
+# Small-size v8-printcap10 live canary. Same rule set as
+# CANARY_V8_PRINTCAP10 (10 SOL first-print cap, ATA rent reclaim, -40% latched
+# stop-loss, +50% entry premium cap) but sized at 0.04 SOL instead of 0.1 SOL
+# so the operator can validate the live execution path on the small dedicated
+# wallet before the 0.1 SOL canary starts. A fresh run directory is required:
+# the live fingerprint freezes the notional, so a resumed 0.1 SOL directory
+# refuses to run at another size. Entry and exit slippage is widened to
+# 100..200 bps from the frozen 50..100 bps because the first live attempts
+# failed on-chain with ``Slippage tolerance exceeded`` (Jupiter /execute at
+# 50 bps while the pump print is still moving); this is a small-size amendment
+# only, and the 0.1 SOL preset keeps its pre-registered 50..100 bps ladder.
+# See docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md.
+CANARY_V8_PRINTCAP10_SMALL: dict[str, Any] = {
+    **CANARY_V8_PRINTCAP10,
+    "notional_sol": 0.04,
+    "live_max_notional_sol": 0.04,
+    "quote_slippage_bps": 100,
+    "quote_max_slippage_bps": 200,
+    "live_slippage_bps": 100,
+    "live_max_slippage_bps": 200,
+}

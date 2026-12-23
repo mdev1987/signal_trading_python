@@ -27,6 +27,7 @@ if str(SRC_DIR) not in sys.path:
 from stream_migrate_lane import (  # noqa: E402
     CANARY_V8,
     CANARY_V8_PRINTCAP10,
+    CANARY_V8_PRINTCAP10_SMALL,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
     STRATEGY_KEYS,
@@ -4921,6 +4922,93 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertEqual(config["live_max_fee_sol"], 0.0025)
         self.assertEqual(config["live_max_notional_sol"], 0.1)
         self.assertEqual(config["live_max_daily_loss_sol"], 0.15)
+
+    def test_printcap10_small_preset_matches_preregistration(self) -> None:
+        overrides = {
+            "notional_sol": 0.04,
+            "live_max_notional_sol": 0.04,
+            "quote_slippage_bps": 100,
+            "quote_max_slippage_bps": 200,
+            "live_slippage_bps": 100,
+            "live_max_slippage_bps": 200,
+        }
+        for key, value in CANARY_V8_PRINTCAP10.items():
+            if key in overrides:
+                continue
+            self.assertEqual(
+                CANARY_V8_PRINTCAP10_SMALL[key],
+                value,
+                f"unexpected drift in {key}",
+            )
+        for key, value in overrides.items():
+            self.assertEqual(CANARY_V8_PRINTCAP10_SMALL[key], value)
+        self.assertEqual(
+            set(CANARY_V8_PRINTCAP10_SMALL),
+            set(CANARY_V8_PRINTCAP10),
+        )
+
+    def test_printcap10_small_preset_overrides_cli_and_weakening_flags(
+        self,
+    ) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small",
+                "--run-dir",
+                "/tmp/canary-printcap10-small",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+                "--notional-sol",
+                "0.1",
+                "--live-max-notional-sol",
+                "0.1",
+                "--live-slippage-bps",
+                "50",
+                "--live-max-slippage-bps",
+                "100",
+                "--live-stop-loss-pct",
+                "0",
+            ]
+        )
+        apply_preset(args)
+        for key, value in CANARY_V8_PRINTCAP10_SMALL.items():
+            self.assertEqual(getattr(args, key), value)
+        self.assertEqual(
+            args.run_dir, Path("/tmp/canary-printcap10-small")
+        )
+        self.assertEqual(args.live_priority_fee_lamports, 2000)
+        self.assertEqual(args.live_jito_tip_lamports, 0)
+        self.assertFalse(args.execute)
+
+    def test_printcap10_small_preset_freezes_the_small_fingerprint(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small",
+                "--run-dir",
+                "/tmp/canary-printcap10-small",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        apply_preset(args)
+        lane = StreamMigrateLane(lane_config_from_args(args), {})
+        config = lane.strategy_config()
+        self.assertEqual(config["notional_sol"], 0.04)
+        self.assertEqual(config["live_max_notional_sol"], 0.04)
+        self.assertEqual(config["quote_slippage_bps"], 100)
+        self.assertEqual(config["quote_max_slippage_bps"], 200)
+        self.assertEqual(config["live_slippage_bps"], 100)
+        self.assertEqual(config["live_max_slippage_bps"], 200)
+        self.assertEqual(config["max_first_print_sol"], 10.0)
+        self.assertTrue(config["live_reclaim_ata_rent"])
+        self.assertEqual(config["live_stop_loss_pct"], 0.40)
+        self.assertEqual(config["live_max_entry_premium_pct"], 0.50)
+        self.assertEqual(config["entry_impact_source"], "price")
 
     def test_canary_preset_freezes_the_whole_fingerprint(self) -> None:
         """Adding a fingerprint field without pinning it here must fail."""

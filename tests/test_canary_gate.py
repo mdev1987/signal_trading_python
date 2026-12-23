@@ -109,6 +109,56 @@ class CanaryPresetTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             lane.apply_preset(args)
 
+    def test_printcap10_small_preset_matches_preregistration(self) -> None:
+        """The small preset inherits printcap10 and only changes size/slippage."""
+        env = {
+            "LIVE_PRIORITY_FEE_LAMPORTS": "2000",
+            "LIVE_JITO_TIP_LAMPORTS": "0",
+        }
+        args = lane.build_parser(env).parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small",
+                "--execute",
+                "--run-dir",
+                "/tmp/canary-printcap10-small-test",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        lane.apply_preset(args)
+        config = lane.lane_config_from_args(args)
+        self.assertEqual(config.mode, "live")
+        self.assertEqual(config.notional_sol, 0.04)
+        self.assertEqual(config.live_max_notional_sol, 0.04)
+        self.assertEqual(config.quote_slippage_bps, 100)
+        self.assertEqual(config.quote_max_slippage_bps, 200)
+        self.assertEqual(config.live_slippage_bps, 100)
+        self.assertEqual(config.live_max_slippage_bps, 200)
+        self.assertEqual(config.max_first_print_sol, 10.0)
+        self.assertTrue(config.live_reclaim_ata_rent)
+        self.assertEqual(config.live_stop_loss_pct, 0.40)
+        self.assertEqual(config.live_max_entry_premium_pct, 0.50)
+        self.assertEqual(config.entry_impact_source, "price")
+        self.assertEqual(config.live_max_fee_sol, 0.0025)
+        self.assertEqual(config.live_max_daily_loss_sol, 0.15)
+        self.assertEqual(config.max_open, 1)
+
+    def test_printcap10_small_preset_requires_explicit_fee_flags(self) -> None:
+        args = lane.build_parser({}).parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small",
+                "--execute",
+                "--run-dir",
+                "/tmp/canary-printcap10-small-test",
+            ]
+        )
+        with self.assertRaises(SystemExit):
+            lane.apply_preset(args)
+
     def test_live_requires_both_mode_and_env_opt_in(self) -> None:
         """Live mode must require --execute and LIVE_TRADING_ENABLED=1."""
         env = {"LIVE_TRADING_ENABLED": "0"}

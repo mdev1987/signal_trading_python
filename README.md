@@ -59,7 +59,8 @@ pyproject.toml
 uv.lock                     # pinned dependency resolution (including dev tools)
 oxfile.toml                 # paper app definition for oxmgr
 oxfile.canary.toml          # frozen canary-v8 definition (not approved/started)
-oxfile.canary.printcap10.toml # pre-registered canary-v8-printcap10 definition (not approved/started)
+oxfile.canary.printcap10.toml # pre-registered canary-v8-printcap10 (0.1 SOL) definition (not approved/started)
+oxfile.canary.printcap10.small.toml # pre-registered canary-v8-printcap10-small (0.04 SOL) smoke definition
 ```
 
 ## Event pipeline and feed safety
@@ -259,7 +260,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `LANE_NOTIFY=1`).
 
 ## Canary gate readiness
 
-The standalone project includes two pre-registered live-canary presets with
+The standalone project includes three pre-registered live-canary presets with
 separate oxmgr definitions:
 
 - `oxfile.canary.toml` / `--preset canary-v8`: the original frozen canary
@@ -267,16 +268,26 @@ separate oxmgr definitions:
   `output/live/stream_migrate_v8_printcap10_canary01`). Its first four closed
   live trades were all losses, and it was stopped by the operator. It remains
   frozen and must not be edited or restarted without explicit approval.
-- `oxfile.canary.printcap10.toml` / `--preset canary-v8-printcap10`: the new
-  pre-registration (`stream-migrate-canary-printcap10`, run directory
+- `oxfile.canary.printcap10.toml` / `--preset canary-v8-printcap10`: the 0.1
+  SOL pre-registration (`stream-migrate-canary-printcap10`, run directory
   `output/live/stream_migrate_v8_printcap10_canary02`), documented in the
   research repository at `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md`.
+  It had zero fills and two failed entry attempts (`Slippage tolerance
+  exceeded`) before being stopped; it remains pending until the small smoke
+  canary proves the live path.
+- `oxfile.canary.printcap10.small.toml` /
+  `--preset canary-v8-printcap10-small`: the 0.04 SOL smoke canary
+  (`stream-migrate-canary-printcap10-small`, run directory
+  `output/live/stream_migrate_v8_printcap10_canary02_small`), documented at
+  `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION.md`. It inherits every
+  `canary-v8-printcap10` rule and only changes the stake/max notional to
+  `0.04 SOL` and the entry/exit slippage ladder to `100..200 bps`.
 
-Both are **pre-registered only**: **not approved for launch**, **not armed**
-and **not started** by the paper deployment. Complete validation and the
-activation checklist below before considering any live canary. The paper lane
-must stay stopped while a canary runs on this host: both would share the
-PumpAPI websocket and double the Jupiter quote load.
+All three are **pre-registered only** and are never armed or started by the
+paper deployment. Complete validation and the activation checklist below
+before considering any live canary. The paper lane must stay stopped while a
+canary runs on this host: both would share the PumpAPI websocket and double
+the Jupiter quote load.
 
 The frozen `canary-v8` preset pins:
 
@@ -313,11 +324,29 @@ it targets catastrophic marks rather than those four ordinary losses. Both
 controls are off in paper/replay and frozen in the live fingerprint; changing
 them requires a new preset and new pre-registration.
 
+The `canary-v8-printcap10-small` preset inherits every
+`canary-v8-printcap10` value except:
+
+| item | value |
+|---|---|
+| app / run directory | `stream-migrate-canary-printcap10-small` / `output/live/stream_migrate_v8_printcap10_canary02_small` |
+| stake / live max notional | `0.04 SOL` (`notional_sol=0.04`, `live_max_notional_sol=0.04`) |
+| paper quote slippage ladder | `100..200 bps` (`quote_slippage_bps=100`, `quote_max_slippage_bps=200`) |
+| live order slippage ladder | `100..200 bps` (`live_slippage_bps=100`, `live_max_slippage_bps=200`) |
+| files | new fingerprint/run directory; never pooled with `canary01`, `canary02` or paper |
+
+The wider `100..200 bps` ladder is a small-size execution amendment: the 0.1
+SOL `canary02` app was stopped after two entry attempts failed on-chain with
+`Slippage tolerance exceeded` at the frozen `50..100 bps` ladder before any
+fill was booked. The small preset is the smoke test; switching to the 0.1 SOL
+`canary-v8-printcap10` preset later requires the smoke test to pass and
+explicit operator approval.
+
 ### Canary secret launcher
 
-Both oxmgr definitions (`oxfile.canary.toml` and
-`oxfile.canary.printcap10.toml`) launch the lane through
-`deploy/run_canary_secret.sh`.
+All three oxmgr definitions (`oxfile.canary.toml`,
+`oxfile.canary.printcap10.toml` and `oxfile.canary.printcap10.small.toml`)
+launch the lane through `deploy/run_canary_secret.sh`.
 The wrapper reads `SOLANA_KEY_PASSWORD` from
 `~/.config/signals_trading/canary.keypass` (override with
 `SIGNALS_TRADING_CANARY_KEYPASS_FILE`), outside Git and `.env`. It fails closed
@@ -334,21 +363,22 @@ bash -c 'install -d -m 700 "$HOME/.config/signals_trading"; install -m 600 /dev/
 Never put the password in `.env`, `oxfile.canary*.toml`, Git, or a command-line
 argument.
 
-Activation checklist (all required before real funds are used, for either
-preset; new live rules require the new `canary-v8-printcap10` preset and
-run directory):
+Activation checklist (all required before real funds are used, for any preset;
+new live rules require the new `canary-v8-printcap10-small` smoke preset or the
+0.1 SOL `canary-v8-printcap10` preset and their own run directories):
 
 - [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total);
-      for `canary-v8-printcap10` use a fresh run directory, never reuse
-      `stream_migrate_v8_printcap10_canary01`.
+      use the matching preset's fresh run directory, never reuse
+      `stream_migrate_v8_printcap10_canary01` or another preset's directory.
 - [ ] `SOLANA_RPC_URL` and wallet key configured; prefer the encrypted
       `SOLANA_PRIVATE_KEY_ENC` envelope with `SOLANA_KEY_PASSWORD` supplied by
       a secret launcher/environment (never stored in `.env` or Git).
 - [ ] Canary app environment explicitly sets `LIVE_TRADING_ENABLED=1` (only
       the selected `oxfile.canary*.toml` does this; the paper `.env` stays
       `LIVE_TRADING_ENABLED=0`) and starts with `--mode live --execute` and
-      the matching preset (`--preset canary-v8` or
-      `--preset canary-v8-printcap10`).
+      the matching preset (`--preset canary-v8`,
+      `--preset canary-v8-printcap10` or
+      `--preset canary-v8-printcap10-small`).
 - [ ] The paper lane is stopped on this host while the canary runs, so the two
       lanes do not share the PumpAPI websocket or double Jupiter quote load.
 - [ ] Operator records the paper comparator before launch:
@@ -359,8 +389,9 @@ run directory):
       places the **first live trade manually**, checking the signature on-chain.
 - [ ] Named operator watches the first session; stop rules from
       `docs/V8_LIVE_CANARY_PREREGISTRATION.md` (and
-      `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md` for the new preset)
-      apply (≥95% confirmations, zero unknown broadcasts, latency p90
+      `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md` /
+      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION.md` for the new
+      presets) apply (≥95% confirmations, zero unknown broadcasts, latency p90
       ≤500 ms, 15/30-trade PnL/haircut gates, daily loss cap stops new
       entries).
 - [ ] Never run the paper and canary apps against the same run directory; the
@@ -386,15 +417,20 @@ oxmgr validate oxfile.canary.toml
 oxmgr apply oxfile.canary.toml
 oxmgr status stream-migrate-canary
 
-# New canary-v8-printcap10 preset (new app and run directory):
+# Small 0.04 SOL smoke canary (new app and run directory):
+oxmgr validate oxfile.canary.printcap10.small.toml
+oxmgr apply oxfile.canary.printcap10.small.toml
+oxmgr status stream-migrate-canary-printcap10-small
+
+# 0.1 SOL canary after the smoke test passes and operator approves switching:
 oxmgr validate oxfile.canary.printcap10.toml
 oxmgr apply oxfile.canary.printcap10.toml
 oxmgr status stream-migrate-canary-printcap10
 ```
 
-The canary would run with real funds when armed. Keep
-`LIVE_TRADING_ENABLED=0` in the paper `.env`; do not copy live key material
-into the paper lane until live execution is explicitly approved.
+A canary runs with real funds when armed. Keep `LIVE_TRADING_ENABLED=0` in the
+paper `.env`; do not copy live key material into the paper lane until live
+execution is explicitly approved.
 
 ## Notes
 

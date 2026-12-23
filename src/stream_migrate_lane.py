@@ -69,6 +69,7 @@ from execution_simulator import (
 from stream_lane.constants import (
     CANARY_V8,
     CANARY_V8_PRINTCAP10,
+    CANARY_V8_PRINTCAP10_SMALL,
     DEFAULT_POOLS,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
@@ -156,13 +157,19 @@ def build_parser(
     )
     parser.add_argument(
         "--preset",
-        choices=("canary-v8", "canary-v8-printcap10"),
+        choices=(
+            "canary-v8",
+            "canary-v8-printcap10",
+            "canary-v8-printcap10-small",
+        ),
         default=None,
         help=(
             "apply a frozen launch configuration; canary-v8 is the original "
-            "frozen live canary and canary-v8-printcap10 is the new "
+            "frozen live canary, canary-v8-printcap10 is the new "
             "pre-registered canary with the 10 SOL print cap, ATA reclaim and "
-            "live-only risk controls; both require --execute"
+            "live-only risk controls, and canary-v8-printcap10-small is the "
+            "same rule set at 0.04 SOL with a wider entry-slippage ladder; "
+            "all require --execute"
         ),
     )
     parser.add_argument(
@@ -421,6 +428,7 @@ def build_parser(
 PRESETS: dict[str, dict[str, Any]] = {
     "canary-v8": CANARY_V8,
     "canary-v8-printcap10": CANARY_V8_PRINTCAP10,
+    "canary-v8-printcap10-small": CANARY_V8_PRINTCAP10_SMALL,
 }
 
 
