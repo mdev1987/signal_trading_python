@@ -2,25 +2,30 @@ version = 1
 
 # Pre-registered v8-printcap10 SMALL-size live canary (0.04 SOL smoke test)
 # definition — DO NOT apply/start until the activation gates in README.md and
-# docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION.md are satisfied AND the
-# operator explicitly approves the small canary restart.
+# docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md are satisfied AND
+# the operator explicitly approves the small canary restart.
 #
 # This is a separate app and run directory from both the paper lane and the
 # 0.1 SOL pre-registered canary:
 #   stream-migrate-canary-printcap10-small
-#   output/live/stream_migrate_v8_printcap10_canary02_small
+#   output/live/stream_migrate_v8_printcap10_canary02_small_v2
 #
 # The canary-v8-printcap10-small preset inherits every rule from
 # canary-v8-printcap10 (10 SOL first-print cap, max_open=1, price-gap impact
 # source, entry_impact_fallback=false, fee cap 0.0025 SOL, ATA rent reclaim on,
 # live close retry/stop rules, a -40% latched live-only stop-loss and a +50%
 # live-only entry quote premium cap) but sizes the trade at 0.04 SOL and
-# widens the entry/exit slippage ladder to 100..200 bps. The wider tolerance
-# is a small-size amendment: the 0.1 SOL canary02 attempted two entries that
-# failed on-chain with "Slippage tolerance exceeded" at the frozen 50..100 bps
-# ladder before any fill existed. Once this smoke test proves the live path,
-# the 0.1 SOL preset (stream-migrate-canary-printcap10 / canary02) remains the
-# next pre-registered size and is not authorized by this file.
+# widens the entry/exit slippage ladder to 500..1000 bps. The wider tolerance
+# is a small-size amendment: the 0.1 SOL canary02 failed two entries on-chain
+# with "Slippage tolerance exceeded" at the frozen 50..100 bps ladder, and the
+# first 0.04 SOL small canary attempt at 100 bps reverted after the pump-amm
+# BuyV2 returned 1.45% fewer tokens than quoted, all before any fill existed.
+# The v1 small canary run directory (..._canary02_small) stays on record with
+# zero fills and is not reused; this definition points at the v2
+# pre-registration and run directory.
+# Once this smoke test proves the live path, the 0.1 SOL preset
+# (stream-migrate-canary-printcap10 / canary02) remains the next pre-registered
+# size and is not authorized by this file.
 #
 # Explicit priority fee and Jito tip are supplied here and frozen in the run
 # fingerprint. LIVE_TRADING_ENABLED=1 is required in addition to
@@ -35,7 +40,7 @@ version = 1
 
 [[apps]]
 name = "stream-migrate-canary-printcap10-small"
-command = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone/deploy/run_canary_secret.sh --mode live --execute --preset canary-v8-printcap10-small --live-priority-fee-lamports 2000 --live-jito-tip-lamports 10000 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/live/stream_migrate_v8_printcap10_canary02_small"
+command = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone/deploy/run_canary_secret.sh --mode live --execute --preset canary-v8-printcap10-small --live-priority-fee-lamports 2000 --live-jito-tip-lamports 10000 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/live/stream_migrate_v8_printcap10_canary02_small_v2"
 cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
 restart_policy = "always"
 max_restarts = 100

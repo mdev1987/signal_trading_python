@@ -4075,6 +4075,42 @@ class LiveHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
 
+    def test_definitive_entry_failure_reports_the_real_reason(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(tmp)
+            fake = _FakeLiveExecutor(
+                entry=_prepared_order(),
+                execute_error=LiveExecutionError(
+                    "live_swap_failed",
+                    "status=Failed code=15001 error=Slippage tolerance exceeded",
+                ),
+            )
+            lane.live = fake  # type: ignore[assignment]
+            pending = LiveRaceTests._pending()
+            pending.accepted_ts = 1
+            lane.pending[pending.mint] = pending
+            await lane._quoted_open_live(pending, 1_000_100, 1e-6)
+            self.assertNotIn(pending.mint, lane.pending)
+            self.assertEqual(lane.positions, {})
+            self.assertIsNone(lane.live_blocked_reason)
+            self.assertEqual(lane.skips["live_swap_failed"], 1)
+            self.assertEqual(lane.skips["entry_quote_unavailable"], 0)
+            self.assertEqual(fake.reconciled, [])
+            intents = _intents(tmp)
+            self.assertEqual(
+                [row["event"] for row in intents],
+                ["prepared", "broadcast", "failed"],
+            )
+            self.assertEqual(intents[0]["slippage_bps"], 50)
+            self.assertEqual(intents[1]["signature"], "sig-entry")
+            self.assertEqual(intents[-1]["reason"], "live_swap_failed")
+            self.assertIn(
+                "Slippage tolerance exceeded", intents[-1]["detail"]
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_entry_record_failure_blocks_entries_and_keeps_fill_out_of_book(
         self,
     ) -> None:
@@ -4927,10 +4963,10 @@ class CanaryPresetTests(unittest.TestCase):
         overrides = {
             "notional_sol": 0.04,
             "live_max_notional_sol": 0.04,
-            "quote_slippage_bps": 100,
-            "quote_max_slippage_bps": 200,
-            "live_slippage_bps": 100,
-            "live_max_slippage_bps": 200,
+            "quote_slippage_bps": 500,
+            "quote_max_slippage_bps": 1000,
+            "live_slippage_bps": 500,
+            "live_max_slippage_bps": 1000,
         }
         for key, value in CANARY_V8_PRINTCAP10.items():
             if key in overrides:
@@ -5000,10 +5036,10 @@ class CanaryPresetTests(unittest.TestCase):
         config = lane.strategy_config()
         self.assertEqual(config["notional_sol"], 0.04)
         self.assertEqual(config["live_max_notional_sol"], 0.04)
-        self.assertEqual(config["quote_slippage_bps"], 100)
-        self.assertEqual(config["quote_max_slippage_bps"], 200)
-        self.assertEqual(config["live_slippage_bps"], 100)
-        self.assertEqual(config["live_max_slippage_bps"], 200)
+        self.assertEqual(config["quote_slippage_bps"], 500)
+        self.assertEqual(config["quote_max_slippage_bps"], 1000)
+        self.assertEqual(config["live_slippage_bps"], 500)
+        self.assertEqual(config["live_max_slippage_bps"], 1000)
         self.assertEqual(config["max_first_print_sol"], 10.0)
         self.assertTrue(config["live_reclaim_ata_rent"])
         self.assertEqual(config["live_stop_loss_pct"], 0.40)

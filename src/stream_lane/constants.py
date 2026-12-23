@@ -161,17 +161,20 @@ CANARY_V8_PRINTCAP10: dict[str, Any] = {
 # wallet before the 0.1 SOL canary starts. A fresh run directory is required:
 # the live fingerprint freezes the notional, so a resumed 0.1 SOL directory
 # refuses to run at another size. Entry and exit slippage is widened to
-# 100..200 bps from the frozen 50..100 bps because the first live attempts
-# failed on-chain with ``Slippage tolerance exceeded`` (Jupiter /execute at
-# 50 bps while the pump print is still moving); this is a small-size amendment
-# only, and the 0.1 SOL preset keeps its pre-registered 50..100 bps ladder.
-# See docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md.
+# 500..1000 bps from the frozen 50..100 bps: the 0.1 SOL canary02 failed two
+# entries on-chain with ``Slippage tolerance exceeded`` at 50 bps, and the
+# first 0.04 SOL attempt at 100 bps landed a pump-amm BuyV2 that returned
+# 1.45% fewer tokens than quoted before the router reverted it. The base
+# tolerance embeds in the signed transaction; ``max`` is the wider fallback
+# route ceiling. This is a small-size amendment only, and the 0.1 SOL preset
+# keeps its pre-registered 50..100 bps ladder.
+# See docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V2.md.
 CANARY_V8_PRINTCAP10_SMALL: dict[str, Any] = {
     **CANARY_V8_PRINTCAP10,
     "notional_sol": 0.04,
     "live_max_notional_sol": 0.04,
-    "quote_slippage_bps": 100,
-    "quote_max_slippage_bps": 200,
-    "live_slippage_bps": 100,
-    "live_max_slippage_bps": 200,
+    "quote_slippage_bps": 500,
+    "quote_max_slippage_bps": 1000,
+    "live_slippage_bps": 500,
+    "live_max_slippage_bps": 1000,
 }

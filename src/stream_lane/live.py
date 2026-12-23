@@ -306,6 +306,7 @@ class LiveExecutionMixin:
                     # signs or broadcasts. The 250 ms tick loop must not expire
                     # a pending whose buy may already have landed.
                     pending.in_flight = True
+                    failure: dict[str, str] = {}
                     try:
                         fill = await self._execute_live_prepared(
                             prepared,
@@ -315,6 +316,7 @@ class LiveExecutionMixin:
                             signal_ts=entry_ts,
                             signal_px=entry_px,
                             entry_quote_attempts=attempts,
+                            failure_out=failure,
                         )
                     except Exception as exc:  # noqa: BLE001 - task must survive
                         LOGGER.error(
@@ -373,6 +375,11 @@ class LiveExecutionMixin:
                                 )
                             )
                             rejection = "live_entry_record_failed"
+                    elif failure.get("reason"):
+                        # A definitive failed broadcast is journaled and is not
+                        # ambiguous, but the entry is consumed: report the real
+                        # failure reason instead of a generic quote miss.
+                        rejection = failure["reason"]
                     break
                 if rejection in {
                     "entry_quote_impact",
@@ -662,6 +669,7 @@ class LiveExecutionMixin:
         signal_ts: int | None = None,
         signal_px: float | None = None,
         entry_quote_attempts: int | None = None,
+        failure_out: dict[str, str] | None = None,
     ) -> LiveFill | None:
         """Execute a prepared order with intent journaling, reconciliation and accounting."""
         if self.live is None:
@@ -741,6 +749,7 @@ class LiveExecutionMixin:
             "price_sol": prepared.price_sol,
             "in_amount": prepared.in_amount,
             "out_amount": prepared.out_amount,
+            "slippage_bps": prepared.slippage_bps,
             "prepared_at": prepared.quoted_at_ms,
             "at": int(time.time() * 1000),
         }
@@ -894,6 +903,8 @@ class LiveExecutionMixin:
                     journal_exc,
                 )
             if event == "failed":
+                if failure_out is not None:
+                    failure_out["reason"] = exc.reason
                 LOGGER.warning(
                     "live %s failed for %s (%s)", action, mint, exc.reason
                 )
