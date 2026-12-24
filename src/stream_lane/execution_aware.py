@@ -104,6 +104,28 @@ DEFAULT_EXECUTION_JITO_TIP_LAMPORTS = 10_000
 DEFAULT_EXECUTION_MAX_ATTEMPTS = 3
 DEFAULT_EXECUTION_RETRY_DELAY_MS = 500
 
+# Reasons an observer-only quote request was not sent. These are recorded
+# explicitly so missing coverage is never confused with a zero fill.
+EXECUTION_QUOTE_BUDGET_EXHAUSTED = "quote_budget_exhausted"
+EXECUTION_QUOTE_DEFERRED = "deferred_for_primary_quote"
+EXECUTION_QUOTE_CONCURRENCY_TIMEOUT = "observer_quote_concurrency_timeout"
+EXECUTION_QUOTE_DEFERRED_REASONS = frozenset(
+    {
+        EXECUTION_QUOTE_BUDGET_EXHAUSTED,
+        EXECUTION_QUOTE_DEFERRED,
+        EXECUTION_QUOTE_CONCURRENCY_TIMEOUT,
+    }
+)
+
+
+class ExecutionQuoteDeferred(RuntimeError):
+    """Raised when an observer quote is skipped for priority or budget."""
+
+    def __init__(self, reason: str) -> None:
+        """Store the stable deferred reason."""
+        super().__init__(reason)
+        self.reason = reason
+
 
 def _digest_u64(
     *parts: Any,
@@ -321,6 +343,12 @@ class ExecutionAwareMixin:
         self._execution_pending: dict[str, dict[str, Any]] = {}
         self._execution_entry_tasks: dict[str, asyncio.Task[None]] = {}
         self._execution_close_tasks: dict[str, asyncio.Task[None]] = {}
+        # Observer-only quote traffic isolation. The primary paper/live quote
+        # paths are never routed through this semaphore or budget.
+        self._execution_primary_quote_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._execution_quote_requests: dict[str, int] = {}
+        self._execution_quote_semaphore: asyncio.Semaphore | None = None
+        self._execution_quote_semaphore_loop: Any | None = None
 
     def _execution_aware_enabled(self) -> bool:
         """True only for the additive paper-only execution-aware observer."""
@@ -334,6 +362,150 @@ class ExecutionAwareMixin:
     def _execution_key(mint: str, entry_ts: int) -> str:
         """Stable key for one closed/open paper trade."""
         return f"{mint}:{int(entry_ts)}"
+
+    def _register_execution_primary_quote_task(
+        self, key: str | None, task: asyncio.Task[Any] | None
+    ) -> None:
+        """Attach the primary paper exit quote task for observer reuse.
+
+        The observer consumes the already-issued primary ``_quote_exit`` row
+        for ``quoted_pnl`` instead of issuing a duplicate sell request.
+        """
+        if not key or task is None:
+            return
+        self._execution_primary_quote_tasks[str(key)] = task
+
+    def _execution_quote_semaphore_for_loop(self) -> asyncio.Semaphore:
+        """Return a concurrency limiter bound to the current event loop."""
+        loop = asyncio.get_running_loop()
+        semaphore = self._execution_quote_semaphore
+        if semaphore is None or self._execution_quote_semaphore_loop is not loop:
+            semaphore = asyncio.Semaphore(
+                max(1, int(self.config.execution_max_concurrent_quotes))
+            )
+            self._execution_quote_semaphore = semaphore
+            self._execution_quote_semaphore_loop = loop
+        return semaphore
+
+    def _execution_quote_budget_used(self, key: str) -> int:
+        """Return observer-only quote requests already sent for one trade."""
+        return int(self._execution_quote_requests.get(str(key), 0))
+
+    def _execution_quote_budget_available(self, key: str) -> bool:
+        """True while the trade still has observer quote budget remaining."""
+        limit = max(1, int(self.config.execution_quote_budget_per_trade))
+        return self._execution_quote_budget_used(key) < limit
+
+    def _consume_execution_quote_budget(self, key: str) -> bool:
+        """Consume one observer-only request from the per-trade budget."""
+        key = str(key)
+        limit = max(1, int(self.config.execution_quote_budget_per_trade))
+        used = self._execution_quote_budget_used(key)
+        if used >= limit:
+            return False
+        self._execution_quote_requests[key] = used + 1
+        return True
+
+    def _execution_primary_quote_busy(self) -> bool:
+        """True while the primary entry/round-trip/exit quote path is active."""
+        busy = getattr(self, "_primary_quote_busy", None)
+        return bool(busy()) if callable(busy) else False
+
+    async def _acquire_execution_quote_slot(
+        self, key: str, phase: str
+    ) -> None:
+        """Acquire observer concurrency/budget, yielding to primary quotes.
+
+        Raises :class:`ExecutionQuoteDeferred` without consuming budget when
+        the observer must yield or its request budget is exhausted.
+        """
+        if not self._execution_quote_budget_available(key):
+            raise ExecutionQuoteDeferred(EXECUTION_QUOTE_BUDGET_EXHAUSTED)
+        defer_s = max(
+            0, int(self.config.execution_max_primary_defer_ms)
+        ) / 1000.0
+        deadline = time.monotonic() + defer_s
+        while self._execution_primary_quote_busy():
+            if time.monotonic() >= deadline:
+                raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
+            await asyncio.sleep(0.005)
+        semaphore = self._execution_quote_semaphore_for_loop()
+        while True:
+            remaining = deadline - time.monotonic()
+            wait_s = max(0.05, remaining) if defer_s > 0 else 0.05
+            try:
+                await asyncio.wait_for(semaphore.acquire(), timeout=wait_s)
+            except asyncio.TimeoutError as exc:
+                raise ExecutionQuoteDeferred(
+                    EXECUTION_QUOTE_CONCURRENCY_TIMEOUT
+                ) from exc
+            if self._execution_primary_quote_busy():
+                semaphore.release()
+                if time.monotonic() >= deadline:
+                    raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
+                await asyncio.sleep(0.005)
+                continue
+            if not self._consume_execution_quote_budget(key):
+                semaphore.release()
+                raise ExecutionQuoteDeferred(
+                    EXECUTION_QUOTE_BUDGET_EXHAUSTED
+                )
+            return
+
+    def _release_execution_quote_slot(self) -> None:
+        """Release one observer concurrency slot after a quote request."""
+        semaphore = self._execution_quote_semaphore
+        if semaphore is not None:
+            semaphore.release()
+
+    def _execution_observer_slippage_bps(self) -> int:
+        """Pin observer requests to one tolerance to avoid ladder fan-out."""
+        override = int(self.config.execution_slippage_bps or 0)
+        if override > 0:
+            return max(0, min(10_000, override))
+        return max(0, min(10_000, int(self.config.quote_slippage_bps or 0)))
+
+    def _execution_observer_quote_kwargs(self) -> dict[str, Any]:
+        """Provider controls making one observer attempt one HTTP request."""
+        return {
+            "single_slippage_bps": self._execution_observer_slippage_bps(),
+            "max_attempts": 1,
+        }
+
+    async def _execution_quote_request(
+        self,
+        *,
+        key: str,
+        phase: str,
+        factory: Any,
+        timeout_s: float,
+    ) -> Any:
+        """Run one actual observer quote request inside the isolated budget."""
+        await self._acquire_execution_quote_slot(key, phase)
+        try:
+            return await asyncio.wait_for(factory(), timeout=timeout_s)
+        finally:
+            self._release_execution_quote_slot()
+
+    async def _execution_primary_quote_result(
+        self, key: str
+    ) -> tuple[dict[str, Any] | None, int | None, str | None]:
+        """Await the registered primary exit quote task and return its row."""
+        task = self._execution_primary_quote_tasks.get(str(key))
+        if task is None:
+            return None, None, "primary_exit_quote_missing"
+        try:
+            row = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return None, None, "primary_exit_quote_cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded as missing quote
+            return None, None, f"primary_exit_quote_failed: {type(exc).__name__}"
+        completed_at_ms = int(time.time() * 1000)
+        if not isinstance(row, dict):
+            return None, completed_at_ms, "primary_exit_quote_invalid"
+        return row, completed_at_ms, None
 
     def _ensure_execution_exit_timing(self, job: dict[str, Any]) -> None:
         """Fill in the sampled exit delay and target time for one close job."""
@@ -556,18 +728,33 @@ class ExecutionAwareMixin:
             success_fee = None
             any_quote = False
             last_error: str | None = None
+            quote_kwargs = self._execution_observer_quote_kwargs()
 
             for attempt in range(1, max_attempts + 1):
                 started = time.monotonic()
                 try:
-                    quote = await asyncio.wait_for(
-                        self.quotes.entry_quote(
+                    quote = await self._execution_quote_request(
+                        key=key,
+                        phase="entry",
+                        factory=lambda: self.quotes.entry_quote(
                             snapshot["mint"],
                             float(snapshot["notional_sol"]),
                             None,
+                            **quote_kwargs,
                         ),
-                        timeout=self.config.quote_timeout_s + 2.0,
+                        timeout_s=self.config.quote_timeout_s + 2.0,
                     )
+                except ExecutionQuoteDeferred as exc:
+                    last_error = exc.reason
+                    attempts.append(
+                        {
+                            "attempt": attempt,
+                            "status": exc.reason,
+                            "error": exc.reason,
+                            "ms": round((time.monotonic() - started) * 1000, 1),
+                        }
+                    )
+                    break
                 except Exception as exc:  # noqa: BLE001 - recorded failure
                     last_error = self._quote_error_text(exc)
                     attempts.append(
@@ -732,7 +919,11 @@ class ExecutionAwareMixin:
             else:
                 record.update(
                     {
-                        "status": "entry_quote_unavailable",
+                        "status": (
+                            last_error
+                            if last_error in EXECUTION_QUOTE_DEFERRED_REASONS
+                            else "entry_quote_unavailable"
+                        ),
                         "latency_ms": latency_ms,
                         "target_ts": target_ts,
                         "observed_at_ms": observed_at_ms,
@@ -857,16 +1048,33 @@ class ExecutionAwareMixin:
         any_quote = False
         last_error: str | None = None
         last_quote: Any | None = None
+        quote_kwargs = self._execution_observer_quote_kwargs()
 
         for attempt in range(1, max_attempts + 1):
             started = time.monotonic()
             try:
-                quote = await asyncio.wait_for(
-                    self.quotes.sell_quote_raw(
-                        mint, int(amount_raw), action="exit"
+                quote = await self._execution_quote_request(
+                    key=key,
+                    phase=phase,
+                    factory=lambda: self.quotes.sell_quote_raw(
+                        mint,
+                        int(amount_raw),
+                        action="exit",
+                        **quote_kwargs,
                     ),
-                    timeout=self.config.quote_timeout_s + 2.0,
+                    timeout_s=self.config.quote_timeout_s + 2.0,
                 )
+            except ExecutionQuoteDeferred as exc:
+                last_error = exc.reason
+                attempts.append(
+                    {
+                        "attempt": attempt,
+                        "status": exc.reason,
+                        "error": exc.reason,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                    }
+                )
+                break
             except Exception as exc:  # noqa: BLE001 - recorded failure
                 last_error = self._quote_error_text(exc)
                 attempts.append(
@@ -973,9 +1181,12 @@ class ExecutionAwareMixin:
                 "error": None,
             }
 
-        status = (
-            "execution_failure_exhausted" if any_quote else "quote_unavailable"
-        )
+        if any_quote:
+            status = "execution_failure_exhausted"
+        elif last_error in EXECUTION_QUOTE_DEFERRED_REASONS:
+            status = str(last_error)
+        else:
+            status = "quote_unavailable"
         return {
             "ok": False,
             "status": status,
@@ -1027,6 +1238,142 @@ class ExecutionAwareMixin:
             0, int(result.get("observed_at_ms") or 0) - int(target_ts)
         )
         return result
+
+    def _quoted_from_primary_exit_row(
+        self,
+        *,
+        row: dict[str, Any] | None,
+        completed_at_ms: int | None,
+        primary_error: str | None,
+        notional: float,
+        primary_amount: Any,
+        exit_ts: int,
+    ) -> dict[str, Any]:
+        """Build quoted-exit observation from the primary ``_quote_exit`` row."""
+        rc = None if row is None else dict(row)
+        if rc is not None:
+            rc["reused_primary_quote"] = True
+        if row is None:
+            return {
+                "status": primary_error or "primary_exit_quote_missing",
+                "pnl_sol": None,
+                "return": None,
+                "exit_out_amount": None,
+                "threshold_out_amount": None,
+                "amount_raw": (
+                    int(primary_amount) if primary_amount else None
+                ),
+                "target_ts": exit_ts,
+                "observed_at_ms": None,
+                "error": primary_error or "primary_exit_quote_missing",
+                "reused_primary_quote": True,
+                "result": rc,
+            }
+        if not row.get("ok"):
+            return {
+                "status": "quote_unavailable",
+                "pnl_sol": None,
+                "return": None,
+                "exit_out_amount": None,
+                "threshold_out_amount": None,
+                "amount_raw": (
+                    int(primary_amount) if primary_amount else None
+                ),
+                "target_ts": exit_ts,
+                "observed_at_ms": completed_at_ms,
+                "observation_delay_ms": (
+                    max(0, int(completed_at_ms) - int(exit_ts))
+                    if completed_at_ms is not None
+                    else None
+                ),
+                "error": row.get("error") or "primary_exit_quote_failed",
+                "reused_primary_quote": True,
+                "result": rc,
+            }
+        if row.get("source") != "jupiter":
+            return {
+                "status": "quote_unavailable",
+                "pnl_sol": None,
+                "return": None,
+                "exit_out_amount": None,
+                "threshold_out_amount": None,
+                "amount_raw": (
+                    int(primary_amount) if primary_amount else None
+                ),
+                "target_ts": exit_ts,
+                "observed_at_ms": completed_at_ms,
+                "observation_delay_ms": (
+                    max(0, int(completed_at_ms) - int(exit_ts))
+                    if completed_at_ms is not None
+                    else None
+                ),
+                "error": "quote_not_jupiter",
+                "reused_primary_quote": True,
+                "result": rc,
+            }
+        try:
+            out_amount = int(row.get("out_amount") or 0)
+        except (TypeError, ValueError, OverflowError):
+            out_amount = 0
+        if out_amount <= 0:
+            return {
+                "status": "quote_unavailable",
+                "pnl_sol": None,
+                "return": None,
+                "exit_out_amount": None,
+                "threshold_out_amount": None,
+                "amount_raw": (
+                    int(primary_amount) if primary_amount else None
+                ),
+                "target_ts": exit_ts,
+                "observed_at_ms": completed_at_ms,
+                "observation_delay_ms": (
+                    max(0, int(completed_at_ms) - int(exit_ts))
+                    if completed_at_ms is not None
+                    else None
+                ),
+                "error": "primary_exit_quote_missing_out_amount",
+                "reused_primary_quote": True,
+                "result": rc,
+            }
+        qret, qpnl = quote_return(notional, out_amount)
+        threshold: int | None = None
+        raw_threshold = row.get("other_amount_threshold")
+        try:
+            parsed_threshold = int(raw_threshold or 0)
+        except (TypeError, ValueError, OverflowError):
+            parsed_threshold = 0
+        if parsed_threshold > 0:
+            threshold = min(out_amount, parsed_threshold)
+        else:
+            try:
+                bps = max(
+                    0,
+                    min(10_000, int(row.get("slippage_bps") or 0)),
+                )
+            except (TypeError, ValueError, OverflowError):
+                bps = 0
+            threshold = (out_amount * (10_000 - bps)) // 10_000
+        observed = completed_at_ms
+        return {
+            "status": "ok",
+            "pnl_sol": qpnl,
+            "return": qret,
+            "exit_out_amount": out_amount,
+            "threshold_out_amount": threshold,
+            "amount_raw": (
+                int(primary_amount) if primary_amount else None
+            ),
+            "target_ts": exit_ts,
+            "observed_at_ms": observed,
+            "observation_delay_ms": (
+                max(0, int(observed) - int(exit_ts))
+                if observed is not None
+                else None
+            ),
+            "reused_primary_quote": True,
+            "result": rc,
+        }
 
     async def _execution_close_observer(self, key: str) -> None:
         """Price quoted and execution-adjusted exits at their target times."""
@@ -1083,22 +1430,8 @@ class ExecutionAwareMixin:
                 if expected_entry_amount and int(expected_entry_amount) > 0
                 else None
             )
-            quote_task = None
             sell_task = None
             expected_sell_task = None
-            if (
-                primary_amount
-                and int(primary_amount) > 0
-                and not quoted_restart_unavailable
-            ):
-                quote_task = self._execution_sell_quote(
-                    mint=mint,
-                    amount_raw=int(primary_amount),
-                    key=key,
-                    entry_ts=entry_ts,
-                    phase="exit_quoted",
-                    model_failures=False,
-                )
             if exec_amount and not exec_restart_unavailable:
                 sell_task = self._execution_delayed_sell_quote(
                     mint=mint,
@@ -1126,8 +1459,14 @@ class ExecutionAwareMixin:
                     exit_latency_ms=exit_latency_ms,
                 )
             named_tasks = []
-            if quote_task is not None:
-                named_tasks.append(("quoted", quote_task))
+            if (
+                primary_amount
+                and int(primary_amount) > 0
+                and not quoted_restart_unavailable
+            ):
+                named_tasks.append(
+                    ("primary", self._execution_primary_quote_result(key))
+                )
             if sell_task is not None:
                 named_tasks.append(("exec", sell_task))
             if expected_sell_task is not None:
@@ -1139,7 +1478,7 @@ class ExecutionAwareMixin:
                 name: result
                 for (name, _), result in zip(named_tasks, gathered)
             }
-            qres = result_map.get("quoted")
+            primary_lookup = result_map.get("primary")
             eres = result_map.get("exec")
             xres = result_map.get("expected")
             if (
@@ -1167,37 +1506,18 @@ class ExecutionAwareMixin:
                     "error": "exit_ts_passed_before_restart",
                     "result": None,
                 }
-            elif qres is not None:
-                if qres["ok"]:
-                    qret, qpnl = quote_return(notional, qres["out_amount"])
-                    quoted = {
-                        "status": "ok",
-                        "pnl_sol": qpnl,
-                        "return": qret,
-                        "exit_out_amount": qres["out_amount"],
-                        "threshold_out_amount": qres["threshold_out_amount"],
-                        "amount_raw": int(primary_amount),
-                        "target_ts": exit_ts,
-                        "observed_at_ms": qres.get("observed_at_ms"),
-                        "observation_delay_ms": max(
-                            0,
-                            int(qres.get("observed_at_ms") or 0) - exit_ts,
-                        ),
-                        "result": qres,
-                    }
-                else:
-                    quoted = {
-                        "status": qres["status"],
-                        "pnl_sol": None,
-                        "return": None,
-                        "exit_out_amount": None,
-                        "threshold_out_amount": None,
-                        "amount_raw": int(primary_amount),
-                        "target_ts": exit_ts,
-                        "observed_at_ms": qres.get("observed_at_ms"),
-                        "error": qres["error"],
-                        "result": qres,
-                    }
+            elif primary_lookup is not None:
+                primary_row, primary_completed_at, primary_error = (
+                    primary_lookup
+                )
+                quoted = self._quoted_from_primary_exit_row(
+                    row=primary_row,
+                    completed_at_ms=primary_completed_at,
+                    primary_error=primary_error,
+                    notional=notional,
+                    primary_amount=primary_amount,
+                    exit_ts=exit_ts,
+                )
             else:
                 quoted = {
                     "status": "entry_quote_missing",
@@ -1624,6 +1944,9 @@ class ExecutionAwareMixin:
                 "quoted_status": quoted.get("status"),
                 "quoted_exit_target_ts": exit_ts,
                 "quoted_exit_observed_at_ms": quoted.get("observed_at_ms"),
+                "quoted_exit_reused_primary_quote": bool(
+                    quoted.get("reused_primary_quote")
+                ),
                 "execution_adjusted_pnl": executed.get("pnl_sol"),
                 "execution_adjusted_pnl_sol": executed.get("pnl_sol"),
                 "execution_adjusted_return": executed.get("return"),
@@ -1681,6 +2004,11 @@ class ExecutionAwareMixin:
                     "failure_modeling_enabled": (
                         float(self.config.execution_failure_probability) > 0
                     ),
+                    "result_scope": (
+                        "execution_aware_with_modeled_onchain_failures"
+                        if float(self.config.execution_failure_probability) > 0
+                        else "execution_aware_without_modeled_onchain_failures"
+                    ),
                     "max_attempts": int(self.config.execution_max_attempts),
                     "retry_delay_ms": int(
                         self.config.execution_retry_delay_ms
@@ -1688,6 +2016,19 @@ class ExecutionAwareMixin:
                     "slippage_override_bps": int(
                         self.config.execution_slippage_bps
                     ),
+                    "observer_slippage_bps": int(
+                        self._execution_observer_slippage_bps()
+                    ),
+                    "max_concurrent_quotes": int(
+                        self.config.execution_max_concurrent_quotes
+                    ),
+                    "quote_budget_per_trade": int(
+                        self.config.execution_quote_budget_per_trade
+                    ),
+                    "quote_requests_used": int(
+                        self._execution_quote_budget_used(key)
+                    ),
+                    "quoted_pnl_source": "primary_quote_exit",
                     "execution_adjusted_basis": "slippage_threshold",
                     "execution_expected_basis": "quote_out_amount",
                     "ata_rent_sol_reported": float(ATA_RENT_SOL),
@@ -1699,6 +2040,8 @@ class ExecutionAwareMixin:
                 self._remember_execution_row(row)
             self._execution_pending.pop(key, None)
             self._execution_entries.pop(key, None)
+            self._execution_primary_quote_tasks.pop(key, None)
+            self._execution_quote_requests.pop(key, None)
             self.persist_state()
         except asyncio.CancelledError:
             raise
@@ -1842,9 +2185,17 @@ class ExecutionAwareMixin:
             self.persist_state()
 
     def execution_summary(self) -> dict[str, Any]:
-        """Aggregate the execution-aware PnL conventions and coverage."""
+        """Aggregate the execution-aware PnL conventions and coverage.
+
+        Coverage percentages always use all primary closed trades as their
+        denominator, including trades whose observation row is still pending
+        or missing. Completed observation rows are reported separately so
+        pending work is never mistaken for full coverage.
+        """
         rows = self.execution_trades
-        closed = len(rows)
+        primary_closed = len(self.trades)
+        completed_observations = len(rows)
+        pending_observations = len(self._execution_pending)
         mark = [float(r.get("mark_pnl_sol") or 0.0) for r in rows]
         quoted = [
             float(r["quoted_pnl_sol"])
@@ -1863,7 +2214,11 @@ class ExecutionAwareMixin:
         ]
 
         def coverage(count: int) -> float | None:
-            return round(100.0 * count / closed, 2) if closed else None
+            return (
+                round(100.0 * count / primary_closed, 2)
+                if primary_closed
+                else None
+            )
 
         execution_statuses = sorted(
             {
@@ -1880,7 +2235,20 @@ class ExecutionAwareMixin:
             }
         )
         return {
-            "closed": closed,
+            "primary_closed": primary_closed,
+            # ``closed`` historically named observation rows. Keep it aligned
+            # with primary_closed and expose the observed count explicitly.
+            "closed": primary_closed,
+            "completed_observations": completed_observations,
+            "observed_closed": completed_observations,
+            "pending_observations": pending_observations,
+            "missing_observations": max(
+                0,
+                primary_closed
+                - completed_observations
+                - pending_observations,
+            ),
+            "observation_coverage_pct": coverage(completed_observations),
             "quoted_closed": len(quoted),
             "execution_closed": len(executed),
             "execution_expected_closed": len(expected),
@@ -1893,7 +2261,10 @@ class ExecutionAwareMixin:
                 if r.get("quoted_pnl_sol") is None
                 or r.get("execution_adjusted_pnl_sol") is None
             ),
-            "unresolved_pending_closes": len(self._execution_pending),
+            "incomplete_primary_closed": max(
+                0, primary_closed - len(executed)
+            ),
+            "unresolved_pending_closes": pending_observations,
             "unresolved_pending_entries": sum(
                 1
                 for record in self._execution_entries.values()
@@ -1907,6 +2278,17 @@ class ExecutionAwareMixin:
             "execution_expected_pnl_sol": sum(expected)
             if expected
             else 0.0,
+            "failure_probability": float(
+                self.config.execution_failure_probability
+            ),
+            "failure_modeling_enabled": (
+                float(self.config.execution_failure_probability) > 0
+            ),
+            "result_scope": (
+                "execution_aware_with_modeled_onchain_failures"
+                if float(self.config.execution_failure_probability) > 0
+                else "execution_aware_without_modeled_onchain_failures"
+            ),
             "skipped_statuses": {
                 status: sum(
                     1 for r in rows if r.get("execution_status") == status

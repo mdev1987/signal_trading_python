@@ -314,13 +314,24 @@ class JupiterQuoteProvider:
         if self.metadata is not None:
             await self.metadata.close()
 
-    async def _order(self, params: dict[str, str], *, action: str) -> dict[str, Any]:
+    async def _order(
+        self,
+        params: dict[str, str],
+        *,
+        action: str,
+        max_attempts: int | None = None,
+    ) -> dict[str, Any]:
         """Request Jupiter /order with retries, error classification and latency metadata."""
         client = await self._get_client()
         headers = {"x-api-key": self.api_key} if self.api_key else {}
         last_error: QuoteError | None = None
         attempts = 0
-        for attempt in range(self.retries):
+        attempts_limit = (
+            self.retries
+            if max_attempts is None
+            else max(1, int(max_attempts))
+        )
+        for attempt in range(attempts_limit):
             attempts += 1
             started = time.perf_counter()
             try:
@@ -414,7 +425,7 @@ class JupiterQuoteProvider:
                 # is the other case: no tolerance helps, and the engine will
                 # retry on a later print, so do not burst requests here.
                 break
-            if attempt + 1 < self.retries:
+            if attempt + 1 < attempts_limit:
                 await asyncio.sleep(self.backoff_s * (2**attempt))
         assert last_error is not None
         LOGGER.warning(
@@ -427,7 +438,12 @@ class JupiterQuoteProvider:
         raise last_error
 
     async def _order_with_escalation(
-        self, params: dict[str, str], *, action: str
+        self,
+        params: dict[str, str],
+        *,
+        action: str,
+        single_slippage_bps: int | None = None,
+        max_attempts: int | None = None,
     ) -> dict[str, Any]:
         """Ask for a route, widening the slippage tolerance on a miss.
 
@@ -435,13 +451,28 @@ class JupiterQuoteProvider:
         tolerance is wider than the configured 50 bps. Each level is a fresh
         request; non-route failures propagate immediately so a timeout or an
         auth error is not retried at every tolerance.
+
+        ``single_slippage_bps`` and ``max_attempts`` are additive observation
+        controls: when supplied they pin the request to one tolerance and cap
+        the outer retry loop without changing the default ladder/retry path.
         """
         last_error: QuoteError | None = None
-        levels = slippage_ladder(self.slippage_bps, self.max_slippage_bps)
+        if single_slippage_bps is not None:
+            bps = int(single_slippage_bps)
+            if not 0 <= bps <= 10_000:
+                raise QuoteError(
+                    "quote_bad_request",
+                    f"invalid single slippage bps: {single_slippage_bps}",
+                )
+            levels = (bps,)
+        else:
+            levels = slippage_ladder(self.slippage_bps, self.max_slippage_bps)
         for bps in levels:
             try:
                 payload = await self._order(
-                    {**params, "slippageBps": str(bps)}, action=action
+                    {**params, "slippageBps": str(bps)},
+                    action=action,
+                    max_attempts=max_attempts,
                 )
             except QuoteError as exc:
                 last_error = exc
@@ -473,6 +504,8 @@ class JupiterQuoteProvider:
         reference_price_sol: float | None,
         *,
         decimals: int | None = None,
+        single_slippage_bps: int | None = None,
+        max_attempts: int | None = None,
     ) -> FillQuote:
         """Quote a SOL buy for a token and return a normalized FillQuote."""
         if notional_sol <= 0:
@@ -489,6 +522,8 @@ class JupiterQuoteProvider:
                 "swapMode": "ExactIn",
             },
             action="entry",
+            single_slippage_bps=single_slippage_bps,
+            max_attempts=max_attempts,
         )
         out_amount = int(payload["outAmount"])
         if out_amount <= 0:
@@ -518,6 +553,8 @@ class JupiterQuoteProvider:
         *,
         decimals: int | None = None,
         action: str = "exit",
+        single_slippage_bps: int | None = None,
+        max_attempts: int | None = None,
     ) -> FillQuote:
         """Quote a whole-token sell and return a normalized FillQuote."""
         if size_tokens <= 0:
@@ -534,6 +571,8 @@ class JupiterQuoteProvider:
                 "swapMode": "ExactIn",
             },
             action=action,
+            single_slippage_bps=single_slippage_bps,
+            max_attempts=max_attempts,
         )
         out_lamports = int(payload["outAmount"])
         if out_lamports <= 0:
@@ -562,6 +601,8 @@ class JupiterQuoteProvider:
         *,
         decimals: int | None = None,
         action: str = "preflight",
+        single_slippage_bps: int | None = None,
+        max_attempts: int | None = None,
     ) -> FillQuote:
         """Sell-quote an exact raw token amount.
 
@@ -581,6 +622,8 @@ class JupiterQuoteProvider:
                 "swapMode": "ExactIn",
             },
             action=action,
+            single_slippage_bps=single_slippage_bps,
+            max_attempts=max_attempts,
         )
         out_lamports = int(payload["outAmount"])
         if out_lamports <= 0:

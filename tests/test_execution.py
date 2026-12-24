@@ -1377,6 +1377,51 @@ class QuoteRobustnessTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(quote.slippage_bps, 100)
 
+    async def test_observation_controls_pin_one_slippage_and_attempt(self) -> None:
+        # Observer requests must not fan out across the slippage ladder or
+        # re-run the provider's internal retry loop.
+        response = _FakeResponse(400)
+        response.text = "no route found"
+        client = _FakeHttpClient([response for _ in range(8)])
+        provider = JupiterQuoteProvider(
+            api_key=None,
+            retries=3,
+            backoff_s=0.0,
+            slippage_bps=50,
+            max_slippage_bps=1000,
+            client=client,  # type: ignore[arg-type]
+        )
+        with self.assertRaises(QuoteError) as caught:
+            await provider._order_with_escalation(
+                {"inputMint": "a"},
+                action="exit",
+                single_slippage_bps=50,
+                max_attempts=1,
+            )
+        self.assertEqual(caught.exception.reason, "quote_no_route")
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0]["params"]["slippageBps"], "50")
+
+        server_error = _FakeResponse(500)
+        client = _FakeHttpClient([server_error, server_error, server_error])
+        provider = JupiterQuoteProvider(
+            api_key=None,
+            retries=3,
+            backoff_s=0.0,
+            slippage_bps=50,
+            max_slippage_bps=1000,
+            client=client,  # type: ignore[arg-type]
+        )
+        with self.assertRaises(QuoteError) as caught:
+            await provider._order_with_escalation(
+                {"inputMint": "a"},
+                action="exit",
+                single_slippage_bps=50,
+                max_attempts=1,
+            )
+        self.assertEqual(caught.exception.reason, "quote_server_error")
+        self.assertEqual(len(client.calls), 1)
+
     async def test_pump_mint_decimals_fall_back_when_unindexed(self) -> None:
         client = _FakeHttpClient([_FakeResponse(404)])
         resolver = TokenMetadataResolver(

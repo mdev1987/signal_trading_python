@@ -243,9 +243,10 @@ Each closed trade is appended to `execution.jsonl` with three primary PnL
 conventions side by side plus an expected-output variant:
 
 - `mark_pnl` — the existing paper trade mark (`pnl_sol` on `trades.jsonl`).
-- `quoted_pnl` — actual Jupiter entry quote output sold through an actual
-  Jupiter sell quote taken at the paper exit time; no extra fees or slippage
-  haircut.
+- `quoted_pnl` — actual Jupiter entry quote output sold through the primary
+  paper exit quote's actual Jupiter sell quote at the paper exit time; no
+  extra fees or slippage haircut. The observer reuses the already-issued
+  `_quote_exit` row instead of sending a duplicate sell request.
 - `execution_adjusted_pnl` — the conservative path: an actual Jupiter buy
   quote taken after a deterministically sampled delay from the 17 observed
   live signal-to-fill delays (722–1632 ms), executed at the quote's slippage
@@ -258,12 +259,19 @@ conventions side by side plus an expected-output variant:
   priority fee; the Jito tip is only paid when the bundle lands. ATA rent is
   reported separately (recoverable capital, not a swap cost). Only quotes
   whose source is Jupiter are accepted; replay quotes are rejected.
+  `execution_adjusted_pnl` and `execution_expected_pnl` are simulated
+  delayed-quote results, not proof that a transaction would have landed;
+  confirmed fills require actual execution.
 - `execution_expected_pnl` — the same execution path using each quote's
   expected output (`outAmount`) instead of the conservative slippage
   threshold, reported separately so expected and conservative fills are never
   conflated. Because this is paper-only, `confirmed_entry_fill_out_amount`
   and `confirmed_exit_fill_out_amount` are explicit nulls; quote-derived
-  simulation fills are marked `exit_fill_is_simulated`.
+  simulation fills are marked `exit_fill_is_simulated`. With the deployed
+  default `LANE_EXECUTION_FAILURE_PROBABILITY=0`, label results
+  **execution-aware, without modeled on-chain failures** (`model.result_scope
+  = execution_aware_without_modeled_onchain_failures`); they must not be
+  interpreted as including live failure behavior.
 
 The row carries the full audit under `entry_execution`, `quoted_exit`,
 `execution_exit`, `execution_expected_exit` and `model`: quote
@@ -280,12 +288,28 @@ post-restart quote. Pending future targets resume, and rows already in
 `execution.jsonl` are deduplicated. A replayed/closed-trade row must never be
 edited into `trades.jsonl` or `quotes.jsonl`.
 
-`summary.json["execution_aware"]` reports sums alongside completion coverage
-(`closed`, `quoted_closed`, `execution_closed`,
+Observer quote traffic is isolated from the primary paper quote path: it uses
+a dedicated concurrency limit (`LANE_EXECUTION_MAX_CONCURRENT_QUOTES`, default
+1) and per-trade request budget
+(`LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE`, default 9), and yields for up to
+`LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (default 2000) while a primary
+entry/round-trip/exit quote is active. Each observer attempt is pinned to one
+slippage tolerance and one provider attempt, so retries do not multiply
+through the provider's slippage ladder. A skipped request is recorded with
+status `quote_budget_exhausted`, `deferred_for_primary_quote` or
+`observer_quote_concurrency_timeout` and null PnL, never as a zero fill.
+
+`summary.json["execution_aware"]` reports sums alongside completion coverage.
+Coverage denominators are all primary closed trades: `primary_closed`
+(alias `closed`), `completed_observations` (alias `observed_closed`),
+`pending_observations`, `missing_observations`,
+`observation_coverage_pct`, `quoted_closed`, `execution_closed`,
 `execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
-`execution_expected_coverage_pct`, `incomplete_trades`, unresolved pending
-counts and status counts). Evaluate coverage and skipped statuses together
-with aggregate PnL; incomplete observations are not silently treated as fills.
+`execution_expected_coverage_pct`, `incomplete_trades`,
+`incomplete_primary_closed`, unresolved pending entry counts, status counts,
+`failure_modeling_enabled` and `result_scope`. Evaluate coverage and skipped
+statuses together with aggregate PnL; incomplete observations are not silently
+treated as fills.
 
 Useful environment flags (all off/neutral by default in `.env.example`):
 `LANE_EXECUTION_AWARE_PAPER`, `LANE_EXECUTION_LATENCY_SEED`,
@@ -294,7 +318,10 @@ Useful environment flags (all off/neutral by default in `.env.example`):
 `LANE_EXECUTION_FAILURE_PROBABILITY` (0),
 `LANE_EXECUTION_MAX_ATTEMPTS` (3),
 `LANE_EXECUTION_RETRY_DELAY_MS` (500),
-`LANE_EXECUTION_SLIPPAGE_BPS` (0 = quote threshold). Use a new run directory
+`LANE_EXECUTION_SLIPPAGE_BPS` (0 = quote threshold),
+`LANE_EXECUTION_MAX_CONCURRENT_QUOTES` (1),
+`LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE` (9),
+`LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (2000). Use a new run directory
 for each validation run; do not reuse or edit old canary/paper run directories.
 Enabling execution-aware mode on a directory whose `state.json` was written by
 the normal paper lane is refused (`fresh --run-dir` required).

@@ -18,11 +18,39 @@ from .storage import append_jsonl
 class QuoteHandlingMixin:
     """Jupiter quote handling and direct-pool shadow measurements."""
 
-    def _schedule_quote(self, coro: Any) -> None:
+    def _schedule_quote(self, coro: Any) -> asyncio.Task:
         """Spawn and track a background Jupiter quote task."""
         task = asyncio.create_task(coro)
         self.quote_tasks.add(task)
         task.add_done_callback(self.quote_tasks.discard)
+        return task
+
+    def _primary_quote_enter(self) -> None:
+        """Mark one primary paper/live quote operation as active."""
+        self._primary_quote_depth = (
+            int(getattr(self, "_primary_quote_depth", 0)) + 1
+        )
+
+    def _primary_quote_exit(self) -> None:
+        """Release one active primary quote operation marker."""
+        self._primary_quote_depth = max(
+            0, int(getattr(self, "_primary_quote_depth", 0)) - 1
+        )
+
+    async def _run_primary_quote(self, awaitable: Any) -> Any:
+        """Await a primary quote operation while advertising its priority."""
+        self._primary_quote_enter()
+        try:
+            return await awaitable
+        finally:
+            self._primary_quote_exit()
+
+    def _primary_quote_busy(self) -> bool:
+        """True while a primary entry/round-trip/exit quote is active."""
+        if int(getattr(self, "_primary_quote_depth", 0)) > 0:
+            return True
+        inflight = getattr(self, "quote_inflight", None)
+        return bool(inflight)
     def _append_quote(self, row: dict[str, Any]) -> None:
         """Append one compact quote audit row to quotes.jsonl."""
         append_jsonl(self.quotes_path, row)
@@ -289,7 +317,7 @@ class QuoteHandlingMixin:
             metrics.observe("quote_latency_ms", float(elapsed_ms))
             metrics.increment("quotes_total")
 
-    async def _quote_entry(
+    async def _quote_entry_impl(
         self,
         mint: str,
         entry_ts: int,
@@ -363,6 +391,25 @@ class QuoteHandlingMixin:
             row["route_locked"] = route_locked
         self._append_quote(row)
         return row
+    async def _quote_entry(
+        self,
+        mint: str,
+        entry_ts: int,
+        notional_sol: float,
+        pool_id: str = "",
+        pool_fee_rate: float | None = None,
+    ) -> dict[str, Any]:
+        """Run the primary entry quote under the observation priority marker."""
+        return await self._run_primary_quote(
+            self._quote_entry_impl(
+                mint,
+                entry_ts,
+                notional_sol,
+                pool_id=pool_id,
+                pool_fee_rate=pool_fee_rate,
+            )
+        )
+
     async def _observe_entry_quote(self, position: Position) -> None:
         """Record the buy quote when the gate is in record-only mode."""
         row = await self._quote_entry(
@@ -376,7 +423,7 @@ class QuoteHandlingMixin:
             position.entry_out_amount = int(row["out_amount"])
             self.persist_state()
         await self._quote_roundtrip(position, row)
-    async def _quote_roundtrip(
+    async def _quote_roundtrip_impl(
         self, position: Position, entry_row: dict[str, Any] | None
     ) -> dict[str, Any]:
         """Sell-quote the exact tokens the buy quote returned.
@@ -491,7 +538,15 @@ class QuoteHandlingMixin:
             row["route_locked"] = route_locked
         self._append_quote(row)
         return row
-    async def _quote_exit(
+    async def _quote_roundtrip(
+        self, position: Position, entry_row: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Run the primary round-trip quote under the priority marker."""
+        return await self._run_primary_quote(
+            self._quote_roundtrip_impl(position, entry_row)
+        )
+
+    async def _quote_exit_impl(
         self, position: Position, trade: dict[str, Any]
     ) -> dict[str, Any]:
         """Retry and record the post-close exit quote plus shadow PnL."""
@@ -600,6 +655,7 @@ class QuoteHandlingMixin:
                     "latency_ms": quote.latency_ms,
                     "router": quote.router,
                     "request_id": quote.request_id,
+                    "source": getattr(quote, "source", None),
                     "route_plan": route_plan_summary(quote.raw),
                     # Shadow execution PnL: what this round trip would have
                     # returned, fees and impact included. Never booked.
@@ -619,3 +675,11 @@ class QuoteHandlingMixin:
         self._direct_snapshots.pop(position.mint, None)
         self._direct_locked_snapshots.pop(position.mint, None)
         return row
+
+    async def _quote_exit(
+        self, position: Position, trade: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Run the primary exit quote under the observation priority marker."""
+        return await self._run_primary_quote(
+            self._quote_exit_impl(position, trade)
+        )

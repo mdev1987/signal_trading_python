@@ -674,6 +674,15 @@ class PersistenceMixin:
                 for pending_key, job in raw_pending.items():
                     if isinstance(job, dict):
                         self._execution_pending[str(pending_key)] = job
+            raw_requests = payload.get("execution_quote_requests")
+            if isinstance(raw_requests, dict):
+                for request_key, used in raw_requests.items():
+                    try:
+                        self._execution_quote_requests[str(request_key)] = max(
+                            0, int(used)
+                        )
+                    except (TypeError, ValueError):
+                        continue
         if (
             self.config.mode == "live"
             and payload.get("live_blocked_reason") == "wallet_mismatch"
@@ -871,6 +880,10 @@ class PersistenceMixin:
                 payload["execution_entries"] = dict(self._execution_entries)
             if self._execution_pending:
                 payload["execution_pending"] = dict(self._execution_pending)
+            if self._execution_quote_requests:
+                payload["execution_quote_requests"] = dict(
+                    self._execution_quote_requests
+                )
         atomic_write_json(self.state_path, payload)
         metrics = getattr(self, "metrics", None)
         if metrics is not None:

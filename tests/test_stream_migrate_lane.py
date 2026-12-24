@@ -6520,12 +6520,15 @@ class ExecutionAwarePaperTests(unittest.TestCase):
         class FakeQuotes:
             def __init__(self) -> None:
                 self.entry_calls = 0
+                self.entry_kwargs: list[dict] = []
                 self.sell_calls: list[int] = []
+                self.sell_kwargs: list[dict] = []
 
             async def entry_quote(
                 self, mint, notional_sol, reference_price_sol, **kwargs
             ):
                 self.entry_calls += 1
+                self.entry_kwargs.append(dict(kwargs))
                 out = (
                     entry_out
                     if entry_out is not None
@@ -6552,6 +6555,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
 
             async def sell_quote_raw(self, mint, amount_raw, **kwargs):
                 self.sell_calls.append(int(amount_raw))
+                self.sell_kwargs.append(dict(kwargs))
                 if int(amount_raw) == ExecutionAwarePaperTests.PRIMARY_OUT:
                     out = ExecutionAwarePaperTests.PRIMARY_SELL_OUT
                 else:
@@ -7072,16 +7076,25 @@ class ExecutionAwarePaperTests(unittest.TestCase):
         self.assertFalse(args.execution_aware_paper)
         self.assertEqual(args.execution_priority_fee_lamports, 2_000)
         self.assertEqual(args.execution_jito_tip_lamports, 10_000)
+        self.assertEqual(args.execution_max_concurrent_quotes, 1)
+        self.assertEqual(args.execution_quote_budget_per_trade, 9)
+        self.assertEqual(args.execution_max_primary_defer_ms, 2_000)
         env_args = build_parser(
             {
                 "LANE_EXECUTION_AWARE_PAPER": "1",
                 "LANE_EXECUTION_FAILURE_PROBABILITY": "0.25",
                 "LANE_EXECUTION_LATENCY_SEED": "9",
+                "LANE_EXECUTION_MAX_CONCURRENT_QUOTES": "2",
+                "LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE": "6",
+                "LANE_EXECUTION_MAX_PRIMARY_DEFER_MS": "1500",
             }
         ).parse_args([])
         self.assertTrue(env_args.execution_aware_paper)
         self.assertEqual(env_args.execution_failure_probability, 0.25)
         self.assertEqual(env_args.execution_latency_seed, 9)
+        self.assertEqual(env_args.execution_max_concurrent_quotes, 2)
+        self.assertEqual(env_args.execution_quote_budget_per_trade, 6)
+        self.assertEqual(env_args.execution_max_primary_defer_ms, 1_500)
 
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SystemExit) as raised:
@@ -7269,7 +7282,10 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             again.load_state(now_ms=int(time.time() * 1000))
             self.assertEqual(len(again.execution_trades), 1)
             summary = again.execution_summary()
+            self.assertEqual(summary["primary_closed"], 1)
             self.assertEqual(summary["closed"], 1)
+            self.assertEqual(summary["completed_observations"], 1)
+            self.assertEqual(summary["pending_observations"], 0)
             self.assertEqual(summary["quoted_closed"], 0)
             self.assertEqual(summary["execution_closed"], 0)
             self.assertEqual(summary["execution_expected_closed"], 0)
@@ -7342,6 +7358,335 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 self.assertEqual(restored_quotes.entry_calls, 0)
 
             asyncio.run(resume())
+
+    def test_quoted_pnl_reuses_primary_exit_and_observer_is_pinned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            quotes = self._quotes()
+            lane, row = self._run_closed_trade_async(tmp, quotes=quotes)
+            # The primary _quote_exit row supplies quoted_pnl; the observer
+            # never asks for a second sell quote of the same primary amount.
+            # The two PRIMARY_OUT sells are the primary round-trip quote and
+            # the primary exit quote, not observer duplicates.
+            self.assertEqual(
+                quotes.sell_calls,
+                [
+                    self.PRIMARY_OUT,
+                    self.PRIMARY_OUT,
+                    self.EXEC_THRESHOLD,
+                    self.EXEC_OUT,
+                ],
+            )
+            self.assertEqual(
+                len(
+                    [
+                        kwargs
+                        for kwargs in quotes.sell_kwargs
+                        if kwargs.get("action") == "exit"
+                        and "max_attempts" not in kwargs
+                    ]
+                ),
+                1,
+            )
+            self.assertTrue(row["quoted_exit_reused_primary_quote"])
+            self.assertTrue(row["quoted_exit"]["reused_primary_quote"])
+            self.assertEqual(row["model"]["quoted_pnl_source"], "primary_quote_exit")
+            self.assertEqual(row["quoted_status"], "ok")
+            # Every observer request is pinned to one slippage level and one
+            # provider attempt, preventing the multi-level ladder fan-out.
+            self.assertTrue(quotes.entry_kwargs)
+            self.assertTrue(quotes.sell_kwargs)
+            observer_entry_kwargs = [
+                kwargs
+                for kwargs in quotes.entry_kwargs
+                if kwargs.get("max_attempts") == 1
+            ]
+            self.assertEqual(len(observer_entry_kwargs), 1)
+            self.assertEqual(
+                observer_entry_kwargs[0].get("single_slippage_bps"), 50
+            )
+            primary_entry_kwargs = [
+                kwargs
+                for kwargs in quotes.entry_kwargs
+                if "max_attempts" not in kwargs
+            ]
+            self.assertEqual(len(primary_entry_kwargs), 1)
+            observer_sell_kwargs = [
+                kwargs
+                for kwargs in quotes.sell_kwargs
+                if kwargs.get("max_attempts") == 1
+            ]
+            self.assertEqual(len(observer_sell_kwargs), 2)
+            for kwargs in observer_sell_kwargs:
+                self.assertEqual(kwargs.get("single_slippage_bps"), 50)
+            primary_sell_kwargs = [
+                kwargs
+                for kwargs in quotes.sell_kwargs
+                if kwargs.get("action") == "exit"
+                and "max_attempts" not in kwargs
+            ]
+            self.assertEqual(len(primary_sell_kwargs), 1)
+            self.assertEqual(row["model"]["observer_slippage_bps"], 50)
+            self.assertEqual(row["model"]["max_concurrent_quotes"], 1)
+            self.assertEqual(row["model"]["quote_budget_per_trade"], 9)
+            self.assertEqual(len(lane.trades), 1)
+
+    def test_observer_quote_budget_is_not_a_zero_fill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            quotes = self._quotes()
+            lane, row = self._run_closed_trade_async(
+                tmp,
+                quotes=quotes,
+                config_overrides={"execution_quote_budget_per_trade": 1},
+            )
+            # One observer request (the delayed entry quote) exhausted the
+            # budget. The exit observation is incomplete, never a zero-fill
+            # PnL. Primary round-trip and exit quotes still ran normally.
+            self.assertEqual(quotes.entry_calls, 2)
+            self.assertEqual(
+                quotes.sell_calls, [self.PRIMARY_OUT, self.PRIMARY_OUT]
+            )
+            self.assertEqual(row["quoted_status"], "ok")
+            self.assertIsNotNone(row["quoted_pnl"])
+            self.assertEqual(row["execution_status"], "quote_budget_exhausted")
+            self.assertIsNone(row["execution_adjusted_pnl"])
+            self.assertIsNone(row["execution_expected_pnl"])
+            self.assertEqual(
+                row["execution_exit"]["status"], "quote_budget_exhausted"
+            )
+            self.assertEqual(
+                row["execution_expected_exit"]["status"],
+                "quote_budget_exhausted",
+            )
+            self.assertEqual(
+                row["execution_exit"]["result"]["attempts"][0]["status"],
+                "quote_budget_exhausted",
+            )
+            summary = lane.execution_summary()
+            self.assertEqual(summary["primary_closed"], 1)
+            self.assertEqual(summary["completed_observations"], 1)
+            self.assertEqual(summary["pending_observations"], 0)
+            self.assertEqual(summary["quoted_coverage_pct"], 100.0)
+            self.assertEqual(summary["execution_coverage_pct"], 0.0)
+            self.assertEqual(
+                summary["skipped_statuses"],
+                {"quote_budget_exhausted": 1},
+            )
+            self.assertEqual(summary["incomplete_primary_closed"], 1)
+            self.assertFalse(summary["failure_modeling_enabled"])
+            self.assertEqual(
+                summary["result_scope"],
+                "execution_aware_without_modeled_onchain_failures",
+            )
+
+    def test_observer_quote_slot_defers_to_primary_and_limits_concurrency(
+        self,
+    ) -> None:
+        from stream_lane.execution_aware import ExecutionQuoteDeferred
+
+        async def scenario(tmp: str) -> None:
+            lane = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_max_concurrent_quotes=1,
+                    execution_max_primary_defer_ms=20,
+                    execution_quote_budget_per_trade=1,
+                ),
+                {},
+            )
+            called: list[str] = []
+
+            async def factory() -> str:
+                called.append("request")
+                return "quoted"
+
+            lane._primary_quote_enter()
+            try:
+                with self.assertRaises(ExecutionQuoteDeferred) as raised:
+                    await lane._execution_quote_request(
+                        key="MINT:1",
+                        phase="test",
+                        factory=factory,
+                        timeout_s=1.0,
+                    )
+                self.assertEqual(
+                    raised.exception.reason, "deferred_for_primary_quote"
+                )
+                self.assertEqual(called, [])
+            finally:
+                lane._primary_quote_exit()
+            self.assertEqual(
+                await lane._execution_quote_request(
+                    key="MINT:1",
+                    phase="test",
+                    factory=factory,
+                    timeout_s=1.0,
+                ),
+                "quoted",
+            )
+            self.assertEqual(called, ["request"])
+            with self.assertRaises(ExecutionQuoteDeferred) as raised:
+                await lane._execution_quote_request(
+                    key="MINT:1",
+                    phase="test",
+                    factory=factory,
+                    timeout_s=1.0,
+                )
+            self.assertEqual(
+                raised.exception.reason, "quote_budget_exhausted"
+            )
+            self.assertEqual(called, ["request"])
+
+            # A held observer slot makes a second trade's observer defer.
+            concurrency_lane = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_max_concurrent_quotes=1,
+                    execution_max_primary_defer_ms=30,
+                ),
+                {},
+            )
+            held_called: list[str] = []
+
+            async def held_factory() -> str:
+                held_called.append("held")
+                return "held"
+
+            await concurrency_lane._acquire_execution_quote_slot(
+                "A:1", "hold"
+            )
+            try:
+                with self.assertRaises(ExecutionQuoteDeferred) as raised:
+                    await concurrency_lane._execution_quote_request(
+                        key="B:1",
+                        phase="test",
+                        factory=held_factory,
+                        timeout_s=1.0,
+                    )
+                self.assertEqual(
+                    raised.exception.reason,
+                    "observer_quote_concurrency_timeout",
+                )
+                self.assertEqual(held_called, [])
+            finally:
+                concurrency_lane._release_execution_quote_slot()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_observer_exit_defers_to_an_active_primary_exit_quote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> None:
+                lane = StreamMigrateLane(
+                    self._config(
+                        tmp,
+                        execution_max_primary_defer_ms=20,
+                    ),
+                    {},
+                )
+                base_quotes = self._quotes()
+                primary_started = asyncio.Event()
+                release_primary = asyncio.Event()
+
+                class SlowPrimary:
+                    def __getattr__(self, name):
+                        return getattr(base_quotes, name)
+
+                    async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                        if (
+                            int(amount_raw)
+                            == ExecutionAwarePaperTests.PRIMARY_OUT
+                            and kwargs.get("action") == "exit"
+                            and "max_attempts" not in kwargs
+                        ):
+                            primary_started.set()
+                            await release_primary.wait()
+                        return await base_quotes.sell_quote_raw(
+                            mint, amount_raw, **kwargs
+                        )
+
+                lane.quotes = SlowPrimary()
+                base = int(time.time() * 1000)
+                with self._zero_latency():
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                    )
+                    lane.close_due(base + 60_100)
+                    await asyncio.wait_for(primary_started.wait(), timeout=1.0)
+                    await asyncio.sleep(0.06)
+                    release_primary.set()
+                    await self._drain(lane)
+                row = json.loads(
+                    (Path(tmp) / "execution.jsonl")
+                    .read_text(encoding="utf-8")
+                    .strip()
+                )
+                # The primary quote still ran and supplied quoted_pnl; the
+                # observer exit attempts deferred without sending any request.
+                self.assertEqual(row["quoted_status"], "ok")
+                self.assertTrue(row["quoted_exit_reused_primary_quote"])
+                self.assertEqual(
+                    row["execution_status"], "deferred_for_primary_quote"
+                )
+                self.assertIsNone(row["execution_adjusted_pnl"])
+                self.assertIsNone(row["execution_expected_pnl"])
+                self.assertEqual(
+                    base_quotes.sell_calls,
+                    [self.PRIMARY_OUT, self.PRIMARY_OUT],
+                )
+                self.assertEqual(
+                    row["execution_exit"]["result"]["attempts"][0]["status"],
+                    "deferred_for_primary_quote",
+                )
+
+            asyncio.run(scenario())
+
+    def test_summary_denominator_includes_all_primary_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> None:
+                lane = StreamMigrateLane(self._config(tmp), {})
+                lane.quotes = self._quotes()
+                base = int(time.time() * 1000)
+                with self._zero_latency():
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                    )
+                    with mock.patch.object(
+                        lane, "_schedule_execution_close", return_value=None
+                    ):
+                        lane.close_due(base + 60_100)
+                        summary = lane.execution_summary()
+                        self.assertEqual(summary["primary_closed"], 1)
+                        self.assertEqual(summary["closed"], 1)
+                        self.assertEqual(summary["completed_observations"], 0)
+                        self.assertEqual(summary["pending_observations"], 1)
+                        self.assertEqual(summary["missing_observations"], 0)
+                        self.assertEqual(summary["observation_coverage_pct"], 0.0)
+                        self.assertEqual(summary["quoted_coverage_pct"], 0.0)
+                        self.assertEqual(summary["execution_coverage_pct"], 0.0)
+                        self.assertEqual(
+                            summary["incomplete_primary_closed"], 1
+                        )
+                    await self._drain(lane)
+
+            asyncio.run(scenario())
 
     def test_exit_latency_delays_execution_sell_quote_and_is_audited(
         self,

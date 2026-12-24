@@ -81,6 +81,12 @@ class LaneConfig:
     execution_retry_delay_ms: int = 500
     # 0 uses each Jupiter quote's own otherAmountThreshold / slippageBps.
     execution_slippage_bps: int = 0
+    # Observer-only Jupiter traffic isolation: at most this many concurrent
+    # observer quote requests, capped total observer quote requests per trade,
+    # and a bounded wait while primary entry/exit quote checks are active.
+    execution_max_concurrent_quotes: int = 1
+    execution_quote_budget_per_trade: int = 9
+    execution_max_primary_defer_ms: int = 2_000
     # v3 live-parity guards. 0 disables each guard, which is the v2 behaviour.
     # Reject a buy route whose own impact estimate is economically void, or one
     # that prices a different market from the feed print we signalled.

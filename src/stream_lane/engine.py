@@ -1198,9 +1198,15 @@ class StreamMigrateLane(
             stats["pnl_sol"],
             f"{pf:.2f}" if pf is not None else "inf",
         )
+        primary_quote_task = None
         if self.quotes is not None:
-            self._schedule_quote(self._quote_exit(position, trade))
+            primary_quote_task = self._schedule_quote(
+                self._quote_exit(position, trade)
+            )
         if execution_close_key:
+            self._register_execution_primary_quote_task(
+                execution_close_key, primary_quote_task
+            )
             self._schedule_execution_close(execution_close_key)
         self._notify(
             format_close_message(

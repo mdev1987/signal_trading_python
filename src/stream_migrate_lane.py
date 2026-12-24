@@ -349,6 +349,27 @@ def build_parser(
         ),
     )
     parser.add_argument(
+        "--execution-max-concurrent-quotes",
+        type=int,
+        default=1,
+        help="maximum concurrent observer-only Jupiter quote requests",
+    )
+    parser.add_argument(
+        "--execution-quote-budget-per-trade",
+        type=int,
+        default=9,
+        help="maximum observer-only Jupiter quote requests per trade",
+    )
+    parser.add_argument(
+        "--execution-max-primary-defer-ms",
+        type=int,
+        default=2_000,
+        help=(
+            "maximum wait for primary entry/exit quote checks before an "
+            "observer quote is deferred"
+        ),
+    )
+    parser.add_argument(
         "--max-entry-price-impact-pct",
         type=float,
         default=0.0,
@@ -610,6 +631,11 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         execution_max_attempts=args.execution_max_attempts,
         execution_retry_delay_ms=args.execution_retry_delay_ms,
         execution_slippage_bps=args.execution_slippage_bps,
+        execution_max_concurrent_quotes=args.execution_max_concurrent_quotes,
+        execution_quote_budget_per_trade=(
+            args.execution_quote_budget_per_trade
+        ),
+        execution_max_primary_defer_ms=args.execution_max_primary_defer_ms,
         max_entry_price_impact_pct=args.max_entry_price_impact_pct,
         max_entry_price_gap=args.max_entry_price_gap,
         entry_impact_fallback=args.entry_impact_fallback,
@@ -709,6 +735,18 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--execution-jito-tip-lamports must be >= 0")
         if not 0 <= args.execution_slippage_bps <= 10_000:
             raise SystemExit("--execution-slippage-bps must be 0..10000")
+        if args.execution_max_concurrent_quotes < 1:
+            raise SystemExit(
+                "--execution-max-concurrent-quotes must be >= 1"
+            )
+        if args.execution_quote_budget_per_trade < 1:
+            raise SystemExit(
+                "--execution-quote-budget-per-trade must be >= 1"
+            )
+        if args.execution_max_primary_defer_ms < 0:
+            raise SystemExit(
+                "--execution-max-primary-defer-ms must be >= 0"
+            )
     if args.mode == "live" and args.notional_sol > args.live_max_notional_sol:
         raise SystemExit(
             f"--notional-sol {args.notional_sol:g} exceeds the live cap "
