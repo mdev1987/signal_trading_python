@@ -431,14 +431,22 @@ class ExecutionAwareMixin:
         defer_s = max(
             0, int(self.config.execution_max_primary_defer_ms)
         ) / 1000.0
-        defer_deadline = time.monotonic() + defer_s
         queue_timeout_s = self._execution_observer_queue_timeout_s()
         semaphore = self._execution_quote_semaphore_for_loop()
+        # The primary-defer timer measures only time spent yielding to an
+        # active primary quote, never time spent waiting behind another
+        # observer in the semaphore queue. It is (re)started each time an
+        # active primary quote is actually detected, including after the
+        # semaphore is acquired.
+        primary_defer_started: float | None = None
         while True:
             while self._execution_primary_quote_busy():
-                if time.monotonic() >= defer_deadline:
+                if primary_defer_started is None:
+                    primary_defer_started = time.monotonic()
+                if time.monotonic() - primary_defer_started >= defer_s:
                     raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
                 await asyncio.sleep(0.005)
+            primary_defer_started = None
             try:
                 await asyncio.wait_for(
                     semaphore.acquire(), timeout=queue_timeout_s
@@ -2344,7 +2352,7 @@ class ExecutionAwareMixin:
                 )
                 for status in quoted_statuses
             },
-            "execution_expected_skipped_statuses": {
+            "execution_expected_statuses": {
                 status: sum(
                     1
                     for r in rows

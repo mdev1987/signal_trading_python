@@ -7662,6 +7662,110 @@ class ExecutionAwarePaperTests(unittest.TestCase):
 
             asyncio.run(scenario())
 
+    def test_primary_defer_timer_starts_on_primary_activity(self) -> None:
+        from stream_lane.execution_aware import ExecutionQuoteDeferred
+
+        async def scenario(tmp: str) -> None:
+            lane = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_max_concurrent_quotes=1,
+                    execution_max_primary_defer_ms=150,
+                    execution_observer_queue_timeout_s=2.0,
+                    execution_quote_budget_per_trade=4,
+                ),
+                {},
+            )
+            order: list[str] = []
+
+            async def release_primary() -> None:
+                await asyncio.sleep(0.42)
+                lane._primary_quote_exit()
+
+            async def first_factory() -> str:
+                order.append("first-start")
+                await asyncio.sleep(0.33)
+                # A primary quote starts shortly before the slot releases.
+                lane._primary_quote_enter()
+                await asyncio.sleep(0.02)
+                order.append("first-end")
+                return "first"
+
+            first = asyncio.create_task(
+                lane._execution_quote_request(
+                    key="A:1",
+                    phase="test",
+                    factory=first_factory,
+                    timeout_s=2.0,
+                )
+            )
+            async def second_factory() -> str:
+                order.append("second-start")
+                return "second"
+
+            release_task = asyncio.create_task(release_primary())
+            await asyncio.sleep(0.02)
+            started = time.monotonic()
+            second = await lane._execution_quote_request(
+                key="B:1",
+                phase="test",
+                factory=second_factory,
+                timeout_s=2.0,
+            )
+            elapsed = time.monotonic() - started
+            first_result = await first
+            await release_task
+            # The second observer waited the semaphore queue (~0.33 s) and
+            # then the fresh primary-defer window (~0.07 s). The primary-defer
+            # timer must not include the queue wait: with the old deadline it
+            # would have deferred immediately on acquiring the slot.
+            self.assertEqual(first_result[0], "first")
+            self.assertEqual(second[0], "second")
+            self.assertGreaterEqual(elapsed, 0.35)
+            self.assertGreaterEqual(second[1], 300.0)
+            self.assertEqual(order[-2:], ["first-end", "second-start"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_expected_output_failure_is_separately_summarized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base_quotes = self._quotes()
+
+            class ExpectedFails:
+                def __getattr__(self, name):
+                    return getattr(base_quotes, name)
+
+                async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                    if int(amount_raw) == ExecutionAwarePaperTests.EXEC_OUT:
+                        raise QuoteError(
+                            "quote_no_route", "expected leg missing"
+                        )
+                    return await base_quotes.sell_quote_raw(
+                        mint, amount_raw, **kwargs
+                    )
+
+            lane, row = self._run_closed_trade_async(
+                tmp,
+                quotes=ExpectedFails(),
+                config_overrides={"execution_max_attempts": 1},
+            )
+            # The conservative path succeeded; the expected-output leg failed.
+            self.assertEqual(row["execution_status"], "ok")
+            self.assertEqual(
+                row["execution_expected_status"], "quote_unavailable"
+            )
+            self.assertIsNotNone(row["execution_adjusted_pnl"])
+            self.assertIsNone(row["execution_expected_pnl"])
+            summary = lane.execution_summary()
+            self.assertEqual(summary["execution_closed"], 1)
+            self.assertEqual(summary["execution_expected_closed"], 0)
+            self.assertEqual(summary["execution_expected_coverage_pct"], 0.0)
+            self.assertEqual(
+                summary["execution_expected_statuses"],
+                {"quote_unavailable": 1},
+            )
+
     def test_observer_queue_wait_is_separate_from_primary_defer(self) -> None:
         from stream_lane.execution_aware import ExecutionQuoteDeferred
 

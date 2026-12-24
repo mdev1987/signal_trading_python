@@ -312,7 +312,7 @@ Coverage denominators are all primary closed trades: `primary_closed`
 `execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
 `execution_expected_coverage_pct`, `incomplete_trades`,
 `incomplete_primary_closed`, unresolved pending entry counts, status counts
-(including `execution_expected_skipped_statuses`, so an expected-output
+(including `execution_expected_statuses`, so an expected-output
 failure is visible separately even when the conservative path succeeded),
 `failure_modeling_enabled` and `result_scope`. Evaluate coverage and skipped
 statuses together with aggregate PnL; incomplete observations are not silently
