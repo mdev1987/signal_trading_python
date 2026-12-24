@@ -67,6 +67,20 @@ class LaneConfig:
     quote_slippage_bps: int = 50
     quote_max_slippage_bps: int = 1000
     quote_timeout_s: float = 8.0
+    # Additive paper-only execution-aware observation. Off by default and not
+    # part of the strategy fingerprint: it never changes primary paper entries,
+    # exits, marks, skips or balance. When enabled (paper only, quote_checks
+    # required) each closed trade gets mark/quoted/execution-adjusted PnL in
+    # execution.jsonl.
+    execution_aware_paper: bool = False
+    execution_latency_seed: int = 0
+    execution_priority_fee_lamports: int = 2_000
+    execution_jito_tip_lamports: int = 10_000
+    execution_failure_probability: float = 0.0
+    execution_max_attempts: int = 3
+    execution_retry_delay_ms: int = 500
+    # 0 uses each Jupiter quote's own otherAmountThreshold / slippageBps.
+    execution_slippage_bps: int = 0
     # v3 live-parity guards. 0 disables each guard, which is the v2 behaviour.
     # Reject a buy route whose own impact estimate is economically void, or one
     # that prices a different market from the feed print we signalled.

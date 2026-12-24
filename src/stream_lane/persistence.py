@@ -48,6 +48,11 @@ class PersistenceMixin:
     def intents_path(self) -> Path:
         """Return the path to the live intents.jsonl journal."""
         return self.config.run_dir / "intents.jsonl"
+
+    @property
+    def execution_trades_path(self) -> Path:
+        """Return the path to execution.jsonl closed-trade observations."""
+        return self.config.run_dir / "execution.jsonl"
     def acquire_instance_lock(self) -> None:
         """Refuse a second lane process on the same run directory.
 
@@ -465,6 +470,7 @@ class PersistenceMixin:
         for path in (
             self.trades_path,
             self.intents_path,
+            self.execution_trades_path,
             self.config.run_dir / "filters.jsonl",
         ):
             try:
@@ -601,6 +607,12 @@ class PersistenceMixin:
                 "new --run-dir"
             ) from exc
         try:
+            for row in read_jsonl(self.execution_trades_path):
+                if isinstance(row, dict):
+                    self._remember_execution_row(row)
+        except OSError as exc:
+            LOGGER.warning("execution.jsonl unreadable: %s", exc)
+        try:
             for row in read_jsonl(self.quotes_path):
                 kind = row.get("kind")
                 if kind not in ("entry", "roundtrip", "exit"):
@@ -645,6 +657,23 @@ class PersistenceMixin:
                 "a new --run-dir"
             )
         self._check_strategy(payload)
+        if self.config.execution_aware_paper:
+            if payload.get("execution_aware_paper") is not True:
+                raise SystemExit(
+                    "--execution-aware-paper requires a fresh --run-dir: "
+                    "existing state was not produced by this observation "
+                    "mode"
+                )
+            raw_entries = payload.get("execution_entries")
+            if isinstance(raw_entries, dict):
+                for entry_key, entry in raw_entries.items():
+                    if isinstance(entry, dict):
+                        self._execution_entries[str(entry_key)] = entry
+            raw_pending = payload.get("execution_pending")
+            if isinstance(raw_pending, dict):
+                for pending_key, job in raw_pending.items():
+                    if isinstance(job, dict):
+                        self._execution_pending[str(pending_key)] = job
         if (
             self.config.mode == "live"
             and payload.get("live_blocked_reason") == "wallet_mismatch"
@@ -836,6 +865,12 @@ class PersistenceMixin:
             "positions": [asdict(p) for p in self.positions.values()],
             "stats": self.stats(),
         }
+        if self.config.execution_aware_paper:
+            payload["execution_aware_paper"] = True
+            if self._execution_entries:
+                payload["execution_entries"] = dict(self._execution_entries)
+            if self._execution_pending:
+                payload["execution_pending"] = dict(self._execution_pending)
         atomic_write_json(self.state_path, payload)
         metrics = getattr(self, "metrics", None)
         if metrics is not None:
@@ -915,6 +950,8 @@ class PersistenceMixin:
                 "stats": self.stats(),
                 "updated_at": int(time.time() * 1000),
             }
+            if self.config.execution_aware_paper:
+                payload["execution_aware"] = self.execution_summary()
             # Atomic replace: the monitor may read summary.json at any moment
             # and must never see a truncated half-written file.
             atomic_write_json(self.summary_path, payload)

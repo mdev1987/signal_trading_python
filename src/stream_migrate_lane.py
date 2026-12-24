@@ -292,6 +292,63 @@ def build_parser(
     parser.add_argument("--quote-max-slippage-bps", type=int, default=1000)
     parser.add_argument("--quote-timeout-s", type=float, default=8.0)
     parser.add_argument(
+        "--execution-aware-paper",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "paper-only observation mode: for each closed trade record "
+            "mark_pnl, quoted_pnl and execution_adjusted_pnl side by side in "
+            "execution.jsonl using actual Jupiter quotes, sampled live entry "
+            "latency, executable slippage thresholds and live-style fees; "
+            "never changes primary paper entries/exits/balance"
+        ),
+    )
+    parser.add_argument(
+        "--execution-latency-seed",
+        type=int,
+        default=0,
+        help="deterministic seed for sampling the observed live entry delay",
+    )
+    parser.add_argument(
+        "--execution-priority-fee-lamports",
+        type=int,
+        default=2_000,
+        help="modeled priority fee per entry/exit transaction",
+    )
+    parser.add_argument(
+        "--execution-jito-tip-lamports",
+        type=int,
+        default=10_000,
+        help="modeled Jito tip per landed entry/exit transaction",
+    )
+    parser.add_argument(
+        "--execution-failure-probability",
+        type=float,
+        default=0.0,
+        help="per-attempt modeled on-chain execution failure probability",
+    )
+    parser.add_argument(
+        "--execution-max-attempts",
+        type=int,
+        default=3,
+        help="modeled execution/retry attempts per leg",
+    )
+    parser.add_argument(
+        "--execution-retry-delay-ms",
+        type=int,
+        default=500,
+        help="modeled delay before retrying a failed leg",
+    )
+    parser.add_argument(
+        "--execution-slippage-bps",
+        type=int,
+        default=0,
+        help=(
+            "override the quote slippage tolerance in bps for execution-aware "
+            "fills (0 uses each Jupiter quote's otherAmountThreshold/slippage)"
+        ),
+    )
+    parser.add_argument(
         "--max-entry-price-impact-pct",
         type=float,
         default=0.0,
@@ -543,6 +600,16 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         quote_slippage_bps=args.quote_slippage_bps,
         quote_max_slippage_bps=args.quote_max_slippage_bps,
         quote_timeout_s=args.quote_timeout_s,
+        execution_aware_paper=args.execution_aware_paper,
+        execution_latency_seed=args.execution_latency_seed,
+        execution_priority_fee_lamports=(
+            args.execution_priority_fee_lamports
+        ),
+        execution_jito_tip_lamports=args.execution_jito_tip_lamports,
+        execution_failure_probability=args.execution_failure_probability,
+        execution_max_attempts=args.execution_max_attempts,
+        execution_retry_delay_ms=args.execution_retry_delay_ms,
+        execution_slippage_bps=args.execution_slippage_bps,
         max_entry_price_impact_pct=args.max_entry_price_impact_pct,
         max_entry_price_gap=args.max_entry_price_gap,
         entry_impact_fallback=args.entry_impact_fallback,
@@ -616,6 +683,32 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.entry_quote_not_ready_retries < 0:
         raise SystemExit("--entry-quote-not-ready-retries must be >= 0")
+    if args.execution_aware_paper:
+        if args.mode == "live":
+            raise SystemExit(
+                "--execution-aware-paper is paper-only and refuses --mode live"
+            )
+        if not args.quote_checks:
+            raise SystemExit(
+                "--execution-aware-paper requires --quote-checks: actual "
+                "Jupiter quotes are the basis of the observation"
+            )
+        if not 0.0 <= args.execution_failure_probability <= 1.0:
+            raise SystemExit(
+                "--execution-failure-probability must be between 0 and 1"
+            )
+        if args.execution_max_attempts < 1:
+            raise SystemExit("--execution-max-attempts must be >= 1")
+        if args.execution_retry_delay_ms < 0:
+            raise SystemExit("--execution-retry-delay-ms must be >= 0")
+        if args.execution_priority_fee_lamports < 0:
+            raise SystemExit(
+                "--execution-priority-fee-lamports must be >= 0"
+            )
+        if args.execution_jito_tip_lamports < 0:
+            raise SystemExit("--execution-jito-tip-lamports must be >= 0")
+        if not 0 <= args.execution_slippage_bps <= 10_000:
+            raise SystemExit("--execution-slippage-bps must be 0..10000")
     if args.mode == "live" and args.notional_sol > args.live_max_notional_sol:
         raise SystemExit(
             f"--notional-sol {args.notional_sol:g} exceeds the live cap "

@@ -1,0 +1,1229 @@
+"""Execution-aware paper observation model.
+
+This module is an additive, paper-only observer. It never changes the primary
+paper entry, exit, mark, skip, balance or strategy fingerprint. When enabled it
+prices the same frozen paper trades as if they had been executed through
+Jupiter with live-style latency and Solana transaction costs:
+
+* ``mark_pnl`` - the existing paper mark ``pnl_sol``;
+* ``quoted_pnl`` - the actual Jupiter entry quote output sold through the
+  actual Jupiter sell quote at the paper exit time, with no extra cost;
+* ``execution_adjusted_pnl`` - the expected token output from an actual buy
+  quote taken after a sampled live signal-to-fill delay, sold through an actual
+  sell quote at exit time at the quote's slippage threshold, minus network,
+  priority and Jito tip fees, with quote failures, retries and optional
+  modeled on-chain failures.
+
+Every closed-trade observation is appended durably to ``execution.jsonl`` with
+the three PnL metrics side by side and the full quote/fee/retry audit.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import time
+from typing import Any
+
+from paper_bot.execution import ATA_RENT_SOL, NETWORK_FEE_SOL
+
+from .constants import LOGGER, RETURN_CAP
+from .helpers import quote_return, route_plan_summary
+from .storage import append_jsonl
+
+LAMPORTS_PER_SOL = 1_000_000_000
+BASIS_POINTS = 10_000.0
+
+# Observed live entry fill delays (signal print -> confirmed fill), in ms,
+# from 17 live entries on the small canary wallets. Sampling is bootstrap from
+# this empirical distribution, deterministically seeded per trade.
+OBSERVED_LIVE_ENTRY_LATENCY_MS: tuple[int, ...] = (
+    722,
+    739,
+    801,
+    944,
+    1109,
+    1125,
+    1127,
+    1135,
+    1140,
+    1142,
+    1143,
+    1148,
+    1159,
+    1161,
+    1166,
+    1318,
+    1632,
+)
+
+# Live v3/v4/v5 canary priority fee and Jito tip per transaction.
+DEFAULT_EXECUTION_PRIORITY_FEE_LAMPORTS = 2_000
+DEFAULT_EXECUTION_JITO_TIP_LAMPORTS = 10_000
+DEFAULT_EXECUTION_MAX_ATTEMPTS = 3
+DEFAULT_EXECUTION_RETRY_DELAY_MS = 500
+
+
+def _digest_u64(
+    *parts: Any,
+) -> int:
+    """Return a stable 64-bit digest for deterministic sampling."""
+    text = ":".join(str(part) for part in parts)
+    return int.from_bytes(
+        hashlib.sha256(text.encode("utf-8")).digest()[:8], "big"
+    )
+
+
+def sample_entry_latency_ms(
+    mint: str,
+    entry_ts: int,
+    *,
+    seed: int = 0,
+    distribution: tuple[int, ...] = OBSERVED_LIVE_ENTRY_LATENCY_MS,
+) -> int:
+    """Deterministically sample one live-style entry delay for a trade."""
+    if not distribution:
+        return 0
+    index = _digest_u64(seed, mint, int(entry_ts), "entry_latency") % len(
+        distribution
+    )
+    return int(distribution[index])
+
+
+def deterministic_fraction(
+    mint: str,
+    entry_ts: int,
+    phase: str,
+    attempt: int,
+    *,
+    seed: int = 0,
+) -> float:
+    """Return a deterministic uniform [0, 1) draw for a modeled failure."""
+    value = _digest_u64(seed, mint, int(entry_ts), phase, int(attempt))
+    return value / float(1 << 64)
+
+
+def is_actual_jupiter_quote(quote: Any) -> bool:
+    """True only for a quote produced by the live Jupiter provider."""
+    return getattr(quote, "source", None) == "jupiter"
+
+
+def quote_out_amount(quote: Any) -> int | None:
+    """Read the raw output amount from a FillQuote-like object."""
+    raw = getattr(quote, "raw", None)
+    if isinstance(raw, dict):
+        candidate = raw.get("outAmount")
+        if candidate is not None:
+            try:
+                value = int(candidate)
+            except (TypeError, ValueError, OverflowError):
+                value = 0
+            if value > 0:
+                return value
+    out_amount = getattr(quote, "out_amount", None)
+    if out_amount is None:
+        return None
+    try:
+        value = int(out_amount)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value > 0 else None
+
+
+def quote_threshold_out_amount(
+    quote: Any,
+    *,
+    override_slippage_bps: int | None = None,
+) -> tuple[int | None, float]:
+    """Return the slippage-threshold output and effective tolerance.
+
+    Jupiter's ``otherAmountThreshold`` is the minimum output a transaction
+    guarantees at the configured tolerance. When present it is used directly
+    (the conservative executable fill). Otherwise the tolerance is taken from
+    the quote's ``slippage_bps`` / raw ``slippageBps``, or an explicit override.
+    """
+    out_amount = quote_out_amount(quote)
+    if out_amount is None:
+        return None, 0.0
+    raw = getattr(quote, "raw", None)
+    raw = raw if isinstance(raw, dict) else {}
+    override = int(override_slippage_bps or 0)
+
+    threshold: int | None = None
+    if override > 0:
+        bps = override
+        threshold = (out_amount * (BASIS_POINTS - bps)) // BASIS_POINTS
+    else:
+        raw_threshold = raw.get("otherAmountThreshold")
+        if raw_threshold is not None:
+            try:
+                parsed = int(raw_threshold)
+            except (TypeError, ValueError, OverflowError):
+                parsed = 0
+            if parsed > 0:
+                threshold = parsed
+        if threshold is None:
+            raw_bps = quote.get("slippage_bps") if hasattr(quote, "get") else None
+            if raw_bps is None:
+                raw_bps = getattr(quote, "slippage_bps", None)
+            if raw_bps is None:
+                raw_bps = raw.get("slippageBps")
+            try:
+                bps = max(0, min(10_000, int(raw_bps or 0)))
+            except (TypeError, ValueError, OverflowError):
+                bps = 0
+            threshold = (out_amount * (BASIS_POINTS - bps)) // BASIS_POINTS
+
+    threshold = max(0, min(out_amount, int(threshold or 0)))
+    if out_amount <= 0:
+        return threshold, 0.0
+    effective_bps = max(0.0, (1.0 - threshold / out_amount) * BASIS_POINTS)
+    return threshold, effective_bps
+
+
+def tx_fee_components(
+    priority_fee_lamports: int,
+    jito_tip_lamports: int,
+    *,
+    landed: bool = True,
+) -> dict[str, float | int]:
+    """Break down one Solana transaction's modeled fees in SOL.
+
+    A failed transaction still pays the network and priority fee; the Jito tip
+    is only paid when the bundle lands. ATA rent is reported separately because
+    it is recoverable capital, not a swap cost.
+    """
+    priority = max(0, int(priority_fee_lamports or 0))
+    tip_lamports = max(0, int(jito_tip_lamports or 0)) if landed else 0
+    network_sol = float(NETWORK_FEE_SOL)
+    priority_sol = priority / LAMPORTS_PER_SOL
+    tip_sol = tip_lamports / LAMPORTS_PER_SOL
+    return {
+        "network_fee_sol": network_sol,
+        "priority_fee_lamports": priority,
+        "priority_fee_sol": priority_sol,
+        "jito_tip_lamports": tip_lamports,
+        "jito_tip_sol": tip_sol,
+        "total_fee_sol": network_sol + priority_sol + tip_sol,
+        "ata_rent_sol": float(ATA_RENT_SOL),
+        "landed": bool(landed),
+    }
+
+
+def execution_adjusted_return_pnl(
+    *,
+    notional_sol: float,
+    entry_fee_sol: float,
+    exit_value_sol: float,
+    exit_fee_sol: float,
+) -> tuple[float, float]:
+    """Return ``(return_fraction, pnl_sol)`` using live-style accounting.
+
+    Entry cost is the notional plus entry fees; exit proceeds are the sold SOL
+    value minus exit fees. This matches ``_record_live_trade`` in ``live.py``.
+    """
+    entry_cost = float(notional_sol) + float(entry_fee_sol or 0.0)
+    exit_net = float(exit_value_sol or 0.0) - float(exit_fee_sol or 0.0)
+    if entry_cost <= 0:
+        return -1.0, exit_net - entry_cost
+    ret = min(exit_net / entry_cost - 1.0, RETURN_CAP)
+    return ret, exit_net - entry_cost
+
+
+def quote_audit(quote: Any) -> dict[str, Any]:
+    """Return a compact JSON-serializable audit block for one quote."""
+    raw = getattr(quote, "raw", None)
+    raw = raw if isinstance(raw, dict) else {}
+    out_amount = quote_out_amount(quote)
+    threshold, effective_bps = quote_threshold_out_amount(quote)
+    return {
+        "source": getattr(quote, "source", None),
+        "price_sol": getattr(quote, "price_sol", None),
+        "in_amount": getattr(quote, "in_amount", None),
+        "out_amount": out_amount,
+        "other_amount_threshold": threshold,
+        "effective_slippage_bps": effective_bps,
+        "price_impact_pct": getattr(quote, "price_impact_pct", None),
+        "slippage_bps": getattr(quote, "slippage_bps", None),
+        "latency_ms": getattr(quote, "latency_ms", None),
+        "quoted_at_ms": getattr(quote, "quoted_at_ms", None),
+        "router": getattr(quote, "router", None),
+        "request_id": getattr(quote, "request_id", None),
+        "route_plan": route_plan_summary(raw),
+    }
+
+
+class ExecutionAwareMixin:
+    """Paper-only observer for the three execution PnL metrics."""
+
+    def _init_execution_aware(self) -> None:
+        """Initialize execution-aware observation containers."""
+        self.execution_trades: list[dict[str, Any]] = []
+        self._seen_execution_trades: set[tuple[str, int]] = set()
+        self._execution_entries: dict[str, dict[str, Any]] = {}
+        self._execution_pending: dict[str, dict[str, Any]] = {}
+        self._execution_entry_tasks: dict[str, asyncio.Task[None]] = {}
+        self._execution_close_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _execution_aware_enabled(self) -> bool:
+        """True only for the additive paper-only execution-aware observer."""
+        return bool(
+            self.config.execution_aware_paper
+            and self.config.mode == "paper"
+            and self.quotes is not None
+        )
+
+    @staticmethod
+    def _execution_key(mint: str, entry_ts: int) -> str:
+        """Stable key for one closed/open paper trade."""
+        return f"{mint}:{int(entry_ts)}"
+
+    def _prepare_execution_entry(self, position: Any) -> bool:
+        """Register the planned entry-latency observation before persistence."""
+        if not self._execution_aware_enabled():
+            return False
+        key = self._execution_key(position.mint, position.entry_ts)
+        if key in self._execution_entries:
+            return False
+        latency_ms = sample_entry_latency_ms(
+            position.mint,
+            int(position.entry_ts),
+            seed=self.config.execution_latency_seed,
+        )
+        self._execution_entries[key] = {
+            "status": "pending",
+            "key": key,
+            "mint": position.mint,
+            "entry_ts": int(position.entry_ts),
+            "trigger_ts": int(position.trigger_ts),
+            "notional_sol": float(position.notional_sol),
+            "latency_ms": latency_ms,
+            "target_ts": int(position.entry_ts) + latency_ms,
+            "attempts": [],
+            "entry_fee_sol": 0.0,
+            "created_at": int(time.time() * 1000),
+        }
+        return True
+
+    def _spawn_execution_entry(
+        self, key: str, snapshot: dict[str, Any]
+    ) -> None:
+        """Start one background entry observation task if not already running."""
+        if not self._execution_aware_enabled():
+            return
+        if key in self._execution_entry_tasks:
+            return
+        task = asyncio.create_task(self._execution_entry_observer(snapshot))
+        self._execution_entry_tasks[key] = task
+        self.quote_tasks.add(task)
+
+        def _done(_task: asyncio.Task[None]) -> None:
+            """Release task tracking and log unexpected observer failures."""
+            self.quote_tasks.discard(_task)
+            if self._execution_entry_tasks.get(key) is _task:
+                self._execution_entry_tasks.pop(key, None)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "execution-aware entry observer failed for %s: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        task.add_done_callback(_done)
+
+    def _schedule_execution_entry(self, position: Any) -> None:
+        """Spawn the background entry observation task if still pending."""
+        if not self._execution_aware_enabled():
+            return
+        key = self._execution_key(position.mint, position.entry_ts)
+        record = self._execution_entries.get(key)
+        if not record or record.get("status") != "pending":
+            return
+        snapshot = {
+            "mint": position.mint,
+            "entry_ts": int(position.entry_ts),
+            "trigger_ts": int(position.trigger_ts),
+            "notional_sol": float(position.notional_sol),
+            "entry_px": float(position.entry_px),
+            "pool": position.pool,
+            "pool_id": position.pool_id,
+            "liquidity_sol": position.liquidity_sol,
+        }
+        self._spawn_execution_entry(key, snapshot)
+
+    def _ensure_execution_entry_for_job(self, job: dict[str, Any]) -> None:
+        """Schedule an entry observation from a pending close job if missing."""
+        key = str(job["key"])
+        record = self._execution_entries.get(key)
+        if record is not None and record.get("status") != "pending":
+            return
+        if record is None:
+            latency_ms = sample_entry_latency_ms(
+                str(job["mint"]),
+                int(job["entry_ts"]),
+                seed=self.config.execution_latency_seed,
+            )
+            record = {
+                "status": "pending",
+                "key": key,
+                "mint": str(job["mint"]),
+                "entry_ts": int(job["entry_ts"]),
+                "trigger_ts": int(job.get("trigger_ts", job["entry_ts"])),
+                "notional_sol": float(job["notional_sol"]),
+                "latency_ms": latency_ms,
+                "target_ts": int(job["entry_ts"]) + latency_ms,
+                "attempts": [],
+                "entry_fee_sol": 0.0,
+                "created_at": int(time.time() * 1000),
+            }
+            self._execution_entries[key] = record
+        if key in self._execution_entry_tasks:
+            return
+        snapshot = {
+            "mint": str(job["mint"]),
+            "entry_ts": int(job["entry_ts"]),
+            "trigger_ts": int(job.get("trigger_ts", job["entry_ts"])),
+            "notional_sol": float(job["notional_sol"]),
+            "entry_px": float(job.get("entry_px") or 0.0),
+            "pool": job.get("pool") or "",
+            "pool_id": job.get("pool_id") or "",
+            "liquidity_sol": float(job.get("liquidity_sol") or 0.0),
+        }
+        self._spawn_execution_entry(key, snapshot)
+
+    @staticmethod
+    def _quote_error_text(exc: BaseException) -> str:
+        """Format a quote failure with its stable reason."""
+        reason = getattr(exc, "reason", type(exc).__name__)
+        return f"{reason}: {exc}" if str(exc) else str(reason)
+
+    async def _execution_entry_observer(self, snapshot: dict[str, Any]) -> None:
+        """Wait the sampled live delay then fetch an actual Jupiter entry quote."""
+        key = self._execution_key(snapshot["mint"], snapshot["entry_ts"])
+        record = self._execution_entries.get(key)
+        if record is None:
+            record = {
+                "status": "pending",
+                "key": key,
+                "mint": snapshot["mint"],
+                "entry_ts": int(snapshot["entry_ts"]),
+                "trigger_ts": int(snapshot.get("trigger_ts", snapshot["entry_ts"])),
+                "notional_sol": float(snapshot["notional_sol"]),
+                "latency_ms": sample_entry_latency_ms(
+                    snapshot["mint"],
+                    int(snapshot["entry_ts"]),
+                    seed=self.config.execution_latency_seed,
+                ),
+                "attempts": [],
+                "entry_fee_sol": 0.0,
+            }
+            record["target_ts"] = int(record["entry_ts"]) + int(
+                record["latency_ms"]
+            )
+            self._execution_entries[key] = record
+        try:
+            latency_ms = int(record.get("latency_ms") or 0)
+            target_ts = int(
+                record.get("target_ts")
+                or int(snapshot["entry_ts"]) + latency_ms
+            )
+            remaining_ms = target_ts - int(time.time() * 1000)
+            remaining_ms = min(remaining_ms, max(0, latency_ms))
+            if remaining_ms > 0:
+                await asyncio.sleep(remaining_ms / 1000.0)
+            observed_at_ms = int(time.time() * 1000)
+            observation_delay_ms = max(0, observed_at_ms - target_ts)
+
+            max_attempts = max(1, int(self.config.execution_max_attempts))
+            retry_s = max(0.0, self.config.execution_retry_delay_ms / 1000.0)
+            failure_probability = float(
+                self.config.execution_failure_probability
+            )
+            priority = int(self.config.execution_priority_fee_lamports)
+            tip = int(self.config.execution_jito_tip_lamports)
+            attempts: list[dict[str, Any]] = []
+            failed_fees_sol = 0.0
+            last_quote: Any | None = None
+            success_quote: Any | None = None
+            success_fee = None
+            any_quote = False
+            last_error: str | None = None
+
+            for attempt in range(1, max_attempts + 1):
+                started = time.monotonic()
+                try:
+                    quote = await asyncio.wait_for(
+                        self.quotes.entry_quote(
+                            snapshot["mint"],
+                            float(snapshot["notional_sol"]),
+                            None,
+                        ),
+                        timeout=self.config.quote_timeout_s + 2.0,
+                    )
+                except Exception as exc:  # noqa: BLE001 - recorded failure
+                    last_error = self._quote_error_text(exc)
+                    attempts.append(
+                        {
+                            "attempt": attempt,
+                            "status": "quote_error",
+                            "error": last_error,
+                            "ms": round((time.monotonic() - started) * 1000, 1),
+                        }
+                    )
+                    if attempt < max_attempts and retry_s > 0:
+                        await asyncio.sleep(retry_s)
+                    continue
+                if not is_actual_jupiter_quote(quote):
+                    last_error = "quote_not_jupiter"
+                    attempts.append(
+                        {
+                            "attempt": attempt,
+                            "status": "quote_error",
+                            "error": last_error,
+                            "ms": round((time.monotonic() - started) * 1000, 1),
+                        }
+                    )
+                    if attempt < max_attempts and retry_s > 0:
+                        await asyncio.sleep(retry_s)
+                    continue
+                any_quote = True
+                last_quote = quote
+                out_amount = quote_out_amount(quote)
+                if out_amount is None:
+                    last_error = "quote_missing_out_amount"
+                    attempts.append(
+                        {
+                            "attempt": attempt,
+                            "status": "quote_error",
+                            "error": last_error,
+                            "ms": round((time.monotonic() - started) * 1000, 1),
+                        }
+                    )
+                    if attempt < max_attempts and retry_s > 0:
+                        await asyncio.sleep(retry_s)
+                    continue
+
+                modeled_failure = (
+                    failure_probability > 0
+                    and deterministic_fraction(
+                        snapshot["mint"],
+                        int(snapshot["entry_ts"]),
+                        "entry",
+                        attempt,
+                        seed=self.config.execution_latency_seed,
+                    )
+                    < failure_probability
+                )
+                summary = quote_audit(quote)
+                summary["attempt"] = attempt
+                summary["ms"] = round((time.monotonic() - started) * 1000, 1)
+                if modeled_failure:
+                    fee = tx_fee_components(priority, tip, landed=False)
+                    failed_fees_sol += float(fee["total_fee_sol"])
+                    summary.update(
+                        {
+                            "status": "modeled_execution_failure",
+                            "fee": fee,
+                        }
+                    )
+                    attempts.append(summary)
+                    last_error = "modeled_execution_failure"
+                    if attempt < max_attempts and retry_s > 0:
+                        await asyncio.sleep(retry_s)
+                    continue
+
+                fee = tx_fee_components(priority, tip, landed=True)
+                threshold, effective_bps = quote_threshold_out_amount(
+                    quote,
+                    override_slippage_bps=(
+                        self.config.execution_slippage_bps or None
+                    ),
+                )
+                if threshold is None or threshold <= 0:
+                    last_error = "quote_threshold_zero"
+                    attempts.append(
+                        {
+                            "attempt": attempt,
+                            "status": "quote_error",
+                            "error": last_error,
+                            "quote": summary,
+                        }
+                    )
+                    if attempt < max_attempts and retry_s > 0:
+                        await asyncio.sleep(retry_s)
+                    continue
+                summary.update(
+                    {
+                        "status": "ok",
+                        "fee": fee,
+                        "exec_out_amount": threshold,
+                        "effective_slippage_bps": effective_bps,
+                    }
+                )
+                attempts.append(summary)
+                success_quote = quote
+                success_fee = fee
+                break
+
+            if success_quote is not None and success_fee is not None:
+                threshold, effective_bps = quote_threshold_out_amount(
+                    success_quote,
+                    override_slippage_bps=(
+                        self.config.execution_slippage_bps or None
+                    ),
+                )
+                record.update(
+                    {
+                        "status": "ok",
+                        "latency_ms": latency_ms,
+                        "target_ts": target_ts,
+                        "observed_at_ms": observed_at_ms,
+                        "observation_delay_ms": observation_delay_ms,
+                        "entry_quote": quote_audit(success_quote),
+                        "entry_quote_out_amount": quote_out_amount(
+                            success_quote
+                        ),
+                        "exec_out_amount": threshold,
+                        "effective_slippage_bps": effective_bps,
+                        "entry_fee_components": success_fee,
+                        "entry_failed_fees_sol": failed_fees_sol,
+                        "entry_fee_sol": failed_fees_sol
+                        + float(success_fee["total_fee_sol"]),
+                        "attempts": attempts,
+                        "error": None,
+                        "updated_at": int(time.time() * 1000),
+                    }
+                )
+            elif any_quote:
+                record.update(
+                    {
+                        "status": "execution_failure_exhausted",
+                        "latency_ms": latency_ms,
+                        "target_ts": target_ts,
+                        "observed_at_ms": observed_at_ms,
+                        "observation_delay_ms": observation_delay_ms,
+                        "entry_quote": (
+                            quote_audit(last_quote)
+                            if last_quote is not None
+                            else None
+                        ),
+                        "entry_quote_out_amount": (
+                            quote_out_amount(last_quote)
+                            if last_quote is not None
+                            else None
+                        ),
+                        "exec_out_amount": None,
+                        "entry_fee_components": None,
+                        "entry_failed_fees_sol": failed_fees_sol,
+                        "entry_fee_sol": failed_fees_sol,
+                        "attempts": attempts,
+                        "error": last_error,
+                        "updated_at": int(time.time() * 1000),
+                    }
+                )
+            else:
+                record.update(
+                    {
+                        "status": "entry_quote_unavailable",
+                        "latency_ms": latency_ms,
+                        "target_ts": target_ts,
+                        "observed_at_ms": observed_at_ms,
+                        "observation_delay_ms": observation_delay_ms,
+                        "entry_quote": None,
+                        "entry_quote_out_amount": None,
+                        "exec_out_amount": None,
+                        "entry_fee_components": None,
+                        "entry_failed_fees_sol": 0.0,
+                        "entry_fee_sol": 0.0,
+                        "attempts": attempts,
+                        "error": last_error,
+                        "updated_at": int(time.time() * 1000),
+                    }
+                )
+            self._execution_entries[key] = record
+            self.persist_state()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - observer must never kill lane
+            LOGGER.error(
+                "execution-aware entry observer failed for %s: %s: %s",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+
+    def _register_execution_close(
+        self, position: Any, trade: dict[str, Any]
+    ) -> str | None:
+        """Persist a pending close observation before the state snapshot."""
+        if not self._execution_aware_enabled():
+            return None
+        key = self._execution_key(position.mint, int(trade["entry_ts"]))
+        self._execution_pending[key] = {
+            "key": key,
+            "mint": position.mint,
+            "entry_ts": int(trade["entry_ts"]),
+            "exit_ts": int(trade["exit_ts"]),
+            "exit_reason": trade.get("exit_reason"),
+            "trigger_ts": int(position.trigger_ts),
+            "notional_sol": float(position.notional_sol),
+            "entry_px": float(position.entry_px),
+            "entry_out_amount": (
+                int(position.entry_out_amount)
+                if position.entry_out_amount
+                else None
+            ),
+            "entry_quote_attempts": int(
+                getattr(position, "entry_quote_attempts", 1) or 1
+            ),
+            "liquidity_sol": float(getattr(position, "liquidity_sol", 0.0)),
+            "pool": getattr(position, "pool", ""),
+            "quote_mint": getattr(position, "quote_mint", ""),
+            "mcap_sol": getattr(position, "mcap_sol", None),
+            "pool_id": getattr(position, "pool_id", ""),
+            "pool_fee_rate": getattr(position, "pool_fee_rate", None),
+            "entry_pool_id": getattr(position, "entry_pool_id", ""),
+            "entry_pool_locked": getattr(position, "entry_pool_locked", None),
+            "mark_pnl_sol": float(trade.get("pnl_sol") or 0.0),
+            "mark_return": trade.get("return_pct"),
+            "created_at": int(time.time() * 1000),
+        }
+        return key
+
+    def _schedule_execution_close(self, key: str | None) -> None:
+        """Spawn the background close observation task once per pending key."""
+        if not key or not self._execution_aware_enabled():
+            return
+        if key not in self._execution_pending:
+            return
+        if key in self._execution_close_tasks:
+            return
+        task = asyncio.create_task(self._execution_close_observer(key))
+        self._execution_close_tasks[key] = task
+        self.quote_tasks.add(task)
+
+        def _done(_task: asyncio.Task[None]) -> None:
+            """Release close task tracking and log unexpected failures."""
+            self.quote_tasks.discard(_task)
+            if self._execution_close_tasks.get(key) is _task:
+                self._execution_close_tasks.pop(key, None)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "execution-aware close observer failed for %s: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        task.add_done_callback(_done)
+
+    async def _execution_sell_quote(
+        self,
+        *,
+        mint: str,
+        amount_raw: int,
+        key: str,
+        entry_ts: int,
+        phase: str,
+        model_failures: bool,
+    ) -> dict[str, Any]:
+        """Fetch an actual sell quote with retries and optional modeled failures."""
+        max_attempts = max(1, int(self.config.execution_max_attempts))
+        retry_s = max(0.0, self.config.execution_retry_delay_ms / 1000.0)
+        failure_probability = float(self.config.execution_failure_probability)
+        priority = int(self.config.execution_priority_fee_lamports)
+        tip = int(self.config.execution_jito_tip_lamports)
+        attempts: list[dict[str, Any]] = []
+        total_fee_sol = 0.0
+        any_quote = False
+        last_error: str | None = None
+        last_quote: Any | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            started = time.monotonic()
+            try:
+                quote = await asyncio.wait_for(
+                    self.quotes.sell_quote_raw(
+                        mint, int(amount_raw), action="exit"
+                    ),
+                    timeout=self.config.quote_timeout_s + 2.0,
+                )
+            except Exception as exc:  # noqa: BLE001 - recorded failure
+                last_error = self._quote_error_text(exc)
+                attempts.append(
+                    {
+                        "attempt": attempt,
+                        "status": "quote_error",
+                        "error": last_error,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                    }
+                )
+                if attempt < max_attempts and retry_s > 0:
+                    await asyncio.sleep(retry_s)
+                continue
+            if not is_actual_jupiter_quote(quote):
+                last_error = "quote_not_jupiter"
+                attempts.append(
+                    {
+                        "attempt": attempt,
+                        "status": "quote_error",
+                        "error": last_error,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                    }
+                )
+                if attempt < max_attempts and retry_s > 0:
+                    await asyncio.sleep(retry_s)
+                continue
+            out_amount = quote_out_amount(quote)
+            if out_amount is None:
+                last_error = "quote_missing_out_amount"
+                attempts.append(
+                    {
+                        "attempt": attempt,
+                        "status": "quote_error",
+                        "error": last_error,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                    }
+                )
+                if attempt < max_attempts and retry_s > 0:
+                    await asyncio.sleep(retry_s)
+                continue
+            any_quote = True
+            last_quote = quote
+            summary = quote_audit(quote)
+            summary["attempt"] = attempt
+            summary["ms"] = round((time.monotonic() - started) * 1000, 1)
+
+            modeled_failure = (
+                model_failures
+                and failure_probability > 0
+                and deterministic_fraction(
+                    mint,
+                    int(entry_ts),
+                    phase,
+                    attempt,
+                    seed=self.config.execution_latency_seed,
+                )
+                < failure_probability
+            )
+            if modeled_failure:
+                fee = tx_fee_components(priority, tip, landed=False)
+                total_fee_sol += float(fee["total_fee_sol"])
+                summary.update(
+                    {
+                        "status": "modeled_execution_failure",
+                        "fee": fee,
+                    }
+                )
+                attempts.append(summary)
+                last_error = "modeled_execution_failure"
+                if attempt < max_attempts and retry_s > 0:
+                    await asyncio.sleep(retry_s)
+                continue
+
+            fee = tx_fee_components(priority, tip, landed=True)
+            total_fee_sol += float(fee["total_fee_sol"])
+            threshold, effective_bps = quote_threshold_out_amount(
+                quote,
+                override_slippage_bps=(
+                    self.config.execution_slippage_bps or None
+                ),
+            )
+            summary.update(
+                {
+                    "status": "ok",
+                    "fee": fee,
+                    "exec_out_amount": threshold,
+                    "effective_slippage_bps": effective_bps,
+                }
+            )
+            attempts.append(summary)
+            return {
+                "ok": True,
+                "status": "ok",
+                "mint": mint,
+                "amount_raw": int(amount_raw),
+                "quote": quote_audit(quote),
+                "out_amount": out_amount,
+                "threshold_out_amount": threshold,
+                "effective_slippage_bps": effective_bps,
+                "total_fee_sol": total_fee_sol,
+                "attempts": attempts,
+                "error": None,
+            }
+
+        status = (
+            "execution_failure_exhausted" if any_quote else "quote_unavailable"
+        )
+        return {
+            "ok": False,
+            "status": status,
+            "mint": mint,
+            "amount_raw": int(amount_raw),
+            "quote": (
+                quote_audit(last_quote) if last_quote is not None else None
+            ),
+            "out_amount": None,
+            "threshold_out_amount": None,
+            "effective_slippage_bps": None,
+            "total_fee_sol": total_fee_sol,
+            "attempts": attempts,
+            "error": last_error,
+        }
+
+    async def _execution_close_observer(self, key: str) -> None:
+        """Price quoted and execution-adjusted exits at the actual close time."""
+        job = self._execution_pending.get(key)
+        if not job:
+            return
+        job = dict(job)
+        mint = str(job["mint"])
+        entry_ts = int(job["entry_ts"])
+        notional = float(job["notional_sol"])
+        try:
+            self._ensure_execution_entry_for_job(job)
+            entry_task = self._execution_entry_tasks.get(key)
+            if entry_task is not None and not entry_task.done():
+                try:
+                    await asyncio.shield(entry_task)
+                except Exception:  # noqa: BLE001 - recorded via entry state
+                    pass
+            entry = dict(self._execution_entries.get(key) or {})
+
+            quoted: dict[str, Any]
+            primary_amount = job.get("entry_out_amount")
+            entry_status = entry.get("status")
+            exec_amount = (
+                int(entry["exec_out_amount"])
+                if entry_status == "ok" and entry.get("exec_out_amount")
+                else None
+            )
+            # Both exit quotes are taken concurrently at the actual close time.
+            quote_task = None
+            sell_task = None
+            if primary_amount and int(primary_amount) > 0:
+                quote_task = self._execution_sell_quote(
+                    mint=mint,
+                    amount_raw=int(primary_amount),
+                    key=key,
+                    entry_ts=entry_ts,
+                    phase="exit_quoted",
+                    model_failures=False,
+                )
+            if exec_amount:
+                sell_task = self._execution_sell_quote(
+                    mint=mint,
+                    amount_raw=exec_amount,
+                    key=key,
+                    entry_ts=entry_ts,
+                    phase="exit_exec",
+                    model_failures=True,
+                )
+            gathered = await asyncio.gather(
+                *[
+                    task
+                    for task in (quote_task, sell_task)
+                    if task is not None
+                ]
+            )
+            results_iter = iter(gathered)
+            qres = next(results_iter) if quote_task is not None else None
+            eres = next(results_iter) if sell_task is not None else None
+
+            if qres is not None:
+                if qres["ok"]:
+                    qret, qpnl = quote_return(notional, qres["out_amount"])
+                    quoted = {
+                        "status": "ok",
+                        "pnl_sol": qpnl,
+                        "return": qret,
+                        "exit_out_amount": qres["out_amount"],
+                        "threshold_out_amount": qres["threshold_out_amount"],
+                        "amount_raw": int(primary_amount),
+                        "result": qres,
+                    }
+                else:
+                    quoted = {
+                        "status": qres["status"],
+                        "pnl_sol": None,
+                        "return": None,
+                        "exit_out_amount": None,
+                        "threshold_out_amount": None,
+                        "amount_raw": int(primary_amount),
+                        "error": qres["error"],
+                        "result": qres,
+                    }
+            else:
+                quoted = {
+                    "status": "entry_quote_missing",
+                    "pnl_sol": None,
+                    "return": None,
+                    "exit_out_amount": None,
+                    "threshold_out_amount": None,
+                    "amount_raw": None,
+                    "error": "paper entry quote has no out_amount",
+                    "result": None,
+                }
+
+            executed: dict[str, Any]
+            if entry_status == "ok" and entry.get("exec_out_amount"):
+                assert eres is not None
+                entry_fee = float(entry.get("entry_fee_sol") or 0.0)
+                if eres["ok"]:
+                    exit_value_sol = (
+                        float(eres["threshold_out_amount"] or 0)
+                        / LAMPORTS_PER_SOL
+                    )
+                    exit_fee = float(eres["total_fee_sol"])
+                    eret, epnl = execution_adjusted_return_pnl(
+                        notional_sol=notional,
+                        entry_fee_sol=entry_fee,
+                        exit_value_sol=exit_value_sol,
+                        exit_fee_sol=exit_fee,
+                    )
+                    executed = {
+                        "status": "ok",
+                        "pnl_sol": epnl,
+                        "return": eret,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": exit_value_sol,
+                        "exit_fee_sol": exit_fee,
+                        "exit_fill_out_amount": eres["out_amount"],
+                        "exit_threshold_out_amount": eres[
+                            "threshold_out_amount"
+                        ],
+                        "amount_raw": int(entry["exec_out_amount"]),
+                        "result": eres,
+                    }
+                elif eres["status"] == "execution_failure_exhausted":
+                    # The sale never landed within the modeled retry budget.
+                    # Book the conservative liquidation failure: tokens stuck,
+                    # all incurred fees paid.
+                    exit_fee = float(eres["total_fee_sol"])
+                    eret, epnl = execution_adjusted_return_pnl(
+                        notional_sol=notional,
+                        entry_fee_sol=entry_fee,
+                        exit_value_sol=0.0,
+                        exit_fee_sol=exit_fee,
+                    )
+                    executed = {
+                        "status": eres["status"],
+                        "pnl_sol": epnl,
+                        "return": eret,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": 0.0,
+                        "exit_fee_sol": exit_fee,
+                        "exit_fill_out_amount": None,
+                        "exit_threshold_out_amount": None,
+                        "amount_raw": int(entry["exec_out_amount"]),
+                        "error": eres["error"],
+                        "result": eres,
+                    }
+                else:
+                    executed = {
+                        "status": eres["status"],
+                        "pnl_sol": None,
+                        "return": None,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": None,
+                        "exit_fee_sol": eres["total_fee_sol"],
+                        "exit_fill_out_amount": None,
+                        "exit_threshold_out_amount": None,
+                        "amount_raw": int(entry["exec_out_amount"]),
+                        "error": eres["error"],
+                        "result": eres,
+                    }
+            elif entry_status == "execution_failure_exhausted":
+                entry_fee = float(entry.get("entry_fee_sol") or 0.0)
+                eret = (
+                    -entry_fee / notional if notional > 0 else -1.0
+                )
+                executed = {
+                    "status": entry_status,
+                    "pnl_sol": -entry_fee,
+                    "return": eret,
+                    "entry_value_sol": notional,
+                    "entry_fee_sol": entry_fee,
+                    "exit_value_sol": 0.0,
+                    "exit_fee_sol": 0.0,
+                    "error": entry.get("error"),
+                    "result": None,
+                }
+            elif entry_status == "entry_quote_unavailable":
+                executed = {
+                    "status": entry_status,
+                    "pnl_sol": None,
+                    "return": None,
+                    "error": entry.get("error"),
+                    "result": None,
+                }
+            else:
+                executed = {
+                    "status": (
+                        "entry_observation_missing"
+                        if entry_status is None
+                        else str(entry_status)
+                    ),
+                    "pnl_sol": None,
+                    "return": None,
+                    "error": entry.get("error"),
+                    "result": None,
+                }
+
+            row = {
+                "kind": "execution_trade",
+                "key": key,
+                "mint": mint,
+                "trigger_ts": job.get("trigger_ts"),
+                "entry_ts": entry_ts,
+                "exit_ts": job.get("exit_ts"),
+                "exit_reason": job.get("exit_reason"),
+                "notional_sol": notional,
+                "entry_px": job.get("entry_px"),
+                "liquidity_sol": job.get("liquidity_sol"),
+                "pool": job.get("pool"),
+                "quote_mint": job.get("quote_mint"),
+                "mcap_sol": job.get("mcap_sol"),
+                "migration_pool_id": job.get("pool_id") or None,
+                "migration_pool_fee_rate": job.get("pool_fee_rate"),
+                "entry_pool_id": job.get("entry_pool_id") or None,
+                "entry_pool_locked": job.get("entry_pool_locked"),
+                "entry_quote_attempts": job.get("entry_quote_attempts"),
+                # Three PnL conventions side by side. Both the short requested
+                # names and the explicit _sol/_return names are recorded.
+                "mark_pnl": job.get("mark_pnl_sol"),
+                "mark_pnl_sol": job.get("mark_pnl_sol"),
+                "mark_return": job.get("mark_return"),
+                "quoted_pnl": quoted.get("pnl_sol"),
+                "quoted_pnl_sol": quoted.get("pnl_sol"),
+                "quoted_return": quoted.get("return"),
+                "quoted_status": quoted.get("status"),
+                "execution_adjusted_pnl": executed.get("pnl_sol"),
+                "execution_adjusted_pnl_sol": executed.get("pnl_sol"),
+                "execution_adjusted_return": executed.get("return"),
+                "execution_status": executed.get("status"),
+                "entry_execution": entry,
+                "quoted_exit": quoted,
+                "execution_exit": executed,
+                "model": {
+                    "entry_latency_ms": entry.get("latency_ms"),
+                    "latency_distribution": list(
+                        OBSERVED_LIVE_ENTRY_LATENCY_MS
+                    ),
+                    "latency_seed": int(
+                        self.config.execution_latency_seed
+                    ),
+                    "priority_fee_lamports": int(
+                        self.config.execution_priority_fee_lamports
+                    ),
+                    "jito_tip_lamports": int(
+                        self.config.execution_jito_tip_lamports
+                    ),
+                    "failure_probability": float(
+                        self.config.execution_failure_probability
+                    ),
+                    "max_attempts": int(self.config.execution_max_attempts),
+                    "retry_delay_ms": int(
+                        self.config.execution_retry_delay_ms
+                    ),
+                    "slippage_override_bps": int(
+                        self.config.execution_slippage_bps
+                    ),
+                    "ata_rent_sol_reported": float(ATA_RENT_SOL),
+                },
+                "recorded_at": int(time.time() * 1000),
+            }
+            if not self._is_execution_row_seen(row):
+                append_jsonl(self.execution_trades_path, row, durable=True)
+                self._remember_execution_row(row)
+            self._execution_pending.pop(key, None)
+            self._execution_entries.pop(key, None)
+            self.persist_state()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep pending for resume
+            LOGGER.error(
+                "execution-aware close observer failed for %s: %s: %s",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+
+    def _is_execution_row_seen(self, row: dict[str, Any]) -> bool:
+        """Return whether a closed execution row is already recorded."""
+        try:
+            key = (str(row["mint"]), int(row["entry_ts"]))
+        except (KeyError, TypeError, ValueError):
+            return False
+        return key in self._seen_execution_trades
+
+    def _remember_execution_row(self, row: dict[str, Any]) -> None:
+        """Track a closed execution row in memory for deduplication."""
+        try:
+            key = (str(row["mint"]), int(row["entry_ts"]))
+        except (KeyError, TypeError, ValueError):
+            return
+        if key in self._seen_execution_trades:
+            return
+        self._seen_execution_trades.add(key)
+        self.execution_trades.append(row)
+
+    def _resume_execution_paper(self) -> None:
+        """Resume pending execution observations after a state restore."""
+        if not self._execution_aware_enabled():
+            return
+        for key in list(self._execution_pending):
+            self._schedule_execution_close(key)
+        for position in self.positions.values():
+            key = self._execution_key(position.mint, position.entry_ts)
+            record = self._execution_entries.get(key)
+            if record is None:
+                self._prepare_execution_entry(position)
+                record = self._execution_entries.get(key)
+            if record and record.get("status") == "pending":
+                self._schedule_execution_entry(position)
+
+    def execution_summary(self) -> dict[str, Any]:
+        """Aggregate the three execution-aware PnL conventions if available."""
+        rows = self.execution_trades
+        if not rows:
+            return {"closed": 0}
+        mark = [float(r.get("mark_pnl_sol") or 0.0) for r in rows]
+        quoted = [
+            float(r["quoted_pnl_sol"])
+            for r in rows
+            if r.get("quoted_pnl_sol") is not None
+        ]
+        executed = [
+            float(r["execution_adjusted_pnl_sol"])
+            for r in rows
+            if r.get("execution_adjusted_pnl_sol") is not None
+        ]
+        return {
+            "closed": len(rows),
+            "quoted_closed": len(quoted),
+            "execution_closed": len(executed),
+            "mark_pnl_sol": sum(mark),
+            "quoted_pnl_sol": sum(quoted) if quoted else 0.0,
+            "execution_adjusted_pnl_sol": sum(executed)
+            if executed
+            else 0.0,
+            "skipped_statuses": {
+                status: sum(
+                    1 for r in rows if r.get("execution_status") == status
+                )
+                for status in sorted(
+                    {str(r.get("execution_status")) for r in rows}
+                )
+            },
+        }

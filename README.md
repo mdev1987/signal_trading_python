@@ -219,9 +219,66 @@ PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
 - `filters.jsonl` — RugCheck/Helius/CabalSpy snapshots
 - `prints.jsonl` — print journal between state checkpoints
 - `marks.jsonl` — optional closed-position intrabar marks (`LANE_MARK_LOG=1`)
+- `execution.jsonl` — optional paper-only execution-aware PnL observations (`LANE_EXECUTION_AWARE_PAPER=1`)
 - `intents.jsonl` — live broadcast/confirm/unknown/ATA-reclaim journal
 
 Do not point two processes at the same run directory. `lane.lock` enforces one process per directory.
+
+### Execution-aware paper observation (optional, off by default)
+
+Before changing any strategy rule, the paper lane can observe the execution
+gap on the same frozen trades. This mode is **paper-only**, requires
+`--quote-checks` / `LANE_QUOTE_CHECKS=1`, and refuses `--mode live` (the lane
+also refuses to construct live mode with the flag). It is additive and off by
+default: primary paper entries, exits, marks, skips, balance and the strategy
+fingerprint are unchanged.
+
+```bash
+PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
+  --execution-aware-paper \
+  --run-dir output/paper/stream_migrate_execution_aware_YYYYMMDD
+```
+
+Each closed trade is appended to `execution.jsonl` with three PnL conventions
+side by side:
+
+- `mark_pnl` — the existing paper trade mark (`pnl_sol` on `trades.jsonl`).
+- `quoted_pnl` — actual Jupiter entry quote output sold through an actual
+  Jupiter sell quote taken at the paper exit time; no extra fees or slippage
+  haircut.
+- `execution_adjusted_pnl` — an actual Jupiter buy quote taken after a
+  deterministically sampled delay from the 17 observed live signal-to-fill
+  delays (722–1632 ms), executed at the quote's slippage threshold
+  (`otherAmountThreshold` / `slippageBps`, or `LANE_EXECUTION_SLIPPAGE_BPS`),
+  sold through an actual Jupiter sell quote at the paper exit time at its
+  slippage threshold, minus modeled network fee, priority fee and Jito tip on
+  each transaction, with quote failures, retries and optional per-attempt
+  modeled on-chain failures. Failed transactions pay network + priority fee;
+  the Jito tip is only paid when the bundle lands. ATA rent is reported
+  separately (recoverable capital, not a swap cost). Only quotes whose source
+  is Jupiter are accepted; replay quotes are rejected.
+
+The row carries the full audit under `entry_execution`, `quoted_exit`,
+`execution_exit` and `model`: quote latency/impact/router/route plan, expected
+output and slippage threshold, attempt list with errors/retries, fee
+components, `observation_delay_ms`, and statuses such as `ok`,
+`entry_quote_unavailable`, `quote_unavailable` or
+`execution_failure_exhausted`. Observations are persisted in `state.json`
+until recorded, so a restart resumes pending entry/close observations and
+deduplicates rows already in `execution.jsonl`. A replayed/closed-trade row
+must never be edited into `trades.jsonl` or `quotes.jsonl`.
+
+Useful environment flags (all off/neutral by default in `.env.example`):
+`LANE_EXECUTION_AWARE_PAPER`, `LANE_EXECUTION_LATENCY_SEED`,
+`LANE_EXECUTION_PRIORITY_FEE_LAMPORTS` (2000),
+`LANE_EXECUTION_JITO_TIP_LAMPORTS` (10000),
+`LANE_EXECUTION_FAILURE_PROBABILITY` (0),
+`LANE_EXECUTION_MAX_ATTEMPTS` (3),
+`LANE_EXECUTION_RETRY_DELAY_MS` (500),
+`LANE_EXECUTION_SLIPPAGE_BPS` (0 = quote threshold). Use a new run directory
+for each validation run; do not reuse or edit old canary/paper run directories.
+Enabling execution-aware mode on a directory whose `state.json` was written by
+the normal paper lane is refused (`fresh --run-dir` required).
 
 ## Run live (opt-in twice)
 

@@ -32,16 +32,33 @@ from .persistence import PersistenceMixin
 from .notifications import NotificationMixin
 from .quote_handling import QuoteHandlingMixin
 from .events import CriticalEventError, EventPipeline
+from .execution_aware import ExecutionAwareMixin
 from .feed_health import FeedHealth
 from .live import LiveExecutionMixin
 from .metrics import Metrics
 
 
-class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin, LiveExecutionMixin):
+class StreamMigrateLane(
+    PersistenceMixin,
+    NotificationMixin,
+    QuoteHandlingMixin,
+    ExecutionAwareMixin,
+    LiveExecutionMixin,
+):
     """Paper/live stream-migrate trading lane for the v8-printcap10 strategy."""
 
     def __init__(self, config: LaneConfig, env: dict[str, str]) -> None:
         """Initialize lane state, clients, recorder, live executor and notification settings."""
+        if config.execution_aware_paper:
+            if config.mode != "paper":
+                raise ValueError(
+                    "execution-aware paper mode is paper-only; "
+                    "it refuses live mode"
+                )
+            if not config.quote_checks:
+                raise ValueError(
+                    "execution-aware paper mode requires quote_checks"
+                )
         self.config = config
         self.env = env
         self.pending: dict[str, PendingEntry] = {}
@@ -117,6 +134,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 max_slippage_bps=config.live_max_slippage_bps,
             )
             self.live = LiveSolanaExecutor(self.live_config)
+        self._init_execution_aware()
         self.quote_tasks: set[asyncio.Task[None]] = set()
         self.quote_inflight: set[str] = set()
         self.quote_last_attempt: dict[str, int] = {}
@@ -1022,6 +1040,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
             self.locked_prints[position.mint].append((entry_ts, entry_px))
             self._seed_locked_marks(position, entry_ts, entry_px)
         balance_after = self.balance_sol()
+        execution_entry_started = self._prepare_execution_entry(position)
         self.persist_state()
         LOGGER.info(
             "entry     %s  %s  liq=%.1f  first=%.3f SOL  delay=%d ms  px=%.6g  bal=%.4f",
@@ -1040,6 +1059,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 self._schedule_quote(
                     self._quote_roundtrip(position, entry_quote)
                 )
+        if execution_entry_started:
+            self._schedule_execution_entry(position)
         self._notify(
             format_open_message(
                 position,
@@ -1150,6 +1171,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 type(exc).__name__,
                 exc,
             )
+        execution_close_key = self._register_execution_close(position, trade)
         self._append_trade(trade)
         self.positions.pop(position.mint, None)
         self.prints.pop(position.mint, None)
@@ -1178,6 +1200,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         )
         if self.quotes is not None:
             self._schedule_quote(self._quote_exit(position, trade))
+        if execution_close_key:
+            self._schedule_execution_close(execution_close_key)
         self._notify(
             format_close_message(
                 trade,
@@ -1573,6 +1597,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 for mint in self._pending_reclaim_mints():
                     self._schedule_live_reclaim(mint, 1.0)
             self.persist_state()
+            if self._execution_aware_enabled():
+                self._resume_execution_paper()
             await self.start_notifier()
         except SystemExit:
             self.release_instance_lock()

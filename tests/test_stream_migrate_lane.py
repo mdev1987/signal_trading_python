@@ -6465,5 +6465,745 @@ class DirectRouteMeasurementTests(unittest.TestCase):
             asyncio.run(scenario(tmp))
 
 
+class ExecutionAwarePaperTests(unittest.TestCase):
+    """Paper-only execution-aware observer: three PnL metrics side by side."""
+
+    PRIMARY_OUT = 100_000_000_000
+    EXEC_OUT = 98_000_000_000
+    EXEC_THRESHOLD = 97_510_000_000  # 50 bps below EXEC_OUT
+    PRIMARY_SELL_OUT = 105_000_000
+    EXEC_SELL_OUT = 102_000_000
+
+    @staticmethod
+    def _threshold(out: int, bps: int = 50) -> int:
+        return (out * (10_000 - bps)) // 10_000
+
+    def _fill(
+        self,
+        *,
+        in_amount: int,
+        out_amount: int,
+        threshold: int | None = None,
+    ) -> FillQuote:
+        raw = {
+            "outAmount": str(out_amount),
+            "routePlan": [
+                {
+                    "swapInfo": {
+                        "label": "pump-amm",
+                        "ammKey": "POOL-1",
+                        "inAmount": str(in_amount),
+                        "outAmount": str(out_amount),
+                    },
+                    "bps": 10_000,
+                }
+            ],
+        }
+        if threshold is not None:
+            raw["otherAmountThreshold"] = str(threshold)
+        return FillQuote(
+            price_sol=out_amount / 1_000_000_000,
+            source="jupiter",
+            in_amount=in_amount,
+            out_amount=out_amount,
+            price_impact_pct=0.1,
+            router="jupiterz",
+            request_id="req-1",
+            latency_ms=25,
+            quoted_at_ms=int(time.time() * 1000),
+            slippage_bps=50,
+            raw=raw,
+        )
+
+    def _quotes(self, *, entry_out: int | None = None):
+        class FakeQuotes:
+            def __init__(self) -> None:
+                self.entry_calls = 0
+                self.sell_calls: list[int] = []
+
+            async def entry_quote(
+                self, mint, notional_sol, reference_price_sol, **kwargs
+            ):
+                self.entry_calls += 1
+                out = (
+                    entry_out
+                    if entry_out is not None
+                    else (
+                        ExecutionAwarePaperTests.PRIMARY_OUT
+                        if self.entry_calls == 1
+                        else ExecutionAwarePaperTests.EXEC_OUT
+                    )
+                )
+                return self._fill(
+                    in_amount=int(round(notional_sol * 1_000_000_000)),
+                    out_amount=out,
+                    threshold=ExecutionAwarePaperTests._threshold(out),
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return self._fill(
+                    in_amount=ExecutionAwarePaperTests.PRIMARY_OUT,
+                    out_amount=ExecutionAwarePaperTests.PRIMARY_SELL_OUT,
+                    threshold=ExecutionAwarePaperTests._threshold(
+                        ExecutionAwarePaperTests.PRIMARY_SELL_OUT
+                    ),
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                self.sell_calls.append(int(amount_raw))
+                if int(amount_raw) == ExecutionAwarePaperTests.PRIMARY_OUT:
+                    out = ExecutionAwarePaperTests.PRIMARY_SELL_OUT
+                else:
+                    out = ExecutionAwarePaperTests.EXEC_SELL_OUT
+                return self._fill(
+                    in_amount=int(amount_raw),
+                    out_amount=out,
+                    threshold=ExecutionAwarePaperTests._threshold(out),
+                )
+
+            async def close(self) -> None:
+                return None
+
+            _fill = staticmethod(self._fill)
+
+        return FakeQuotes()
+
+    def _config(self, tmp: str, **overrides) -> LaneConfig:
+        values = dict(
+            run_dir=Path(tmp),
+            record_filters=False,
+            quote_checks=True,
+            entry_quote_required=True,
+            quote_timeout_s=0.2,
+            execution_aware_paper=True,
+            execution_priority_fee_lamports=2_000,
+            execution_jito_tip_lamports=10_000,
+            execution_retry_delay_ms=0,
+        )
+        values.update(overrides)
+        return LaneConfig(**values)
+
+    async def _drain(self, lane: StreamMigrateLane) -> None:
+        for _ in range(100):
+            tasks = [t for t in list(lane.quote_tasks) if not t.done()]
+            if not tasks:
+                await asyncio.sleep(0)
+                if not [t for t in list(lane.quote_tasks) if not t.done()]:
+                    return
+                continue
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _run_closed_trade_async(
+        self,
+        tmp: str,
+        *,
+        config_overrides: dict | None = None,
+        failure_probability: float = 0.0,
+        max_attempts: int = 3,
+        quotes=None,
+    ) -> tuple[StreamMigrateLane, dict]:
+        overrides = dict(config_overrides or {})
+        overrides.setdefault(
+            "execution_failure_probability", failure_probability
+        )
+        overrides.setdefault("execution_max_attempts", max_attempts)
+
+        async def scenario() -> tuple[StreamMigrateLane, dict]:
+            lane = StreamMigrateLane(self._config(tmp, **overrides), {})
+            provider = quotes if quotes is not None else self._quotes()
+            lane.quotes = provider
+            base = int(time.time() * 1000)
+            with mock.patch(
+                "stream_lane.execution_aware.sample_entry_latency_ms",
+                return_value=0,
+            ):
+                lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                lane.handle_raw(
+                    json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                )
+                for _ in range(100):
+                    if "MINT" in lane.positions:
+                        break
+                    await asyncio.sleep(0)
+                self.assertIn("MINT", lane.positions)
+                await self._drain(lane)
+                lane.handle_raw(
+                    json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                )
+                lane.close_due(base + 60_100)
+                await self._drain(lane)
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "execution.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(rows), 1)
+            return lane, rows[0]
+
+        return asyncio.run(scenario())
+
+    def test_three_pnl_metrics_are_recorded_side_by_side(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane, row = self._run_closed_trade_async(tmp)
+            trade = lane.trades[0]
+            expected_mark = trade["pnl_sol"]
+            expected_mark_ret = trade["return_pct"]
+            expected_quoted_ret, expected_quoted = quote_return(
+                0.1, self.PRIMARY_SELL_OUT
+            )
+            entry_fee = NETWORK_FEE_SOL + 2_000 / 1_000_000_000 + 10_000 / 1_000_000_000
+            exit_value = self._threshold(self.EXEC_SELL_OUT) / 1_000_000_000
+            expected_exec = (
+                exit_value - entry_fee
+            ) - (0.1 + entry_fee)
+            expected_exec_ret = (
+                (exit_value - entry_fee) / (0.1 + entry_fee) - 1.0
+            )
+            self.assertAlmostEqual(row["mark_pnl"], expected_mark)
+            self.assertAlmostEqual(row["mark_pnl_sol"], expected_mark)
+            self.assertAlmostEqual(row["mark_return"], expected_mark_ret)
+            self.assertAlmostEqual(row["quoted_pnl"], expected_quoted)
+            self.assertAlmostEqual(row["quoted_pnl_sol"], expected_quoted)
+            self.assertAlmostEqual(row["quoted_return"], expected_quoted_ret)
+            self.assertAlmostEqual(
+                row["execution_adjusted_pnl"], expected_exec
+            )
+            self.assertAlmostEqual(
+                row["execution_adjusted_pnl_sol"], expected_exec
+            )
+            self.assertAlmostEqual(
+                row["execution_adjusted_return"], expected_exec_ret
+            )
+            self.assertEqual(row["quoted_status"], "ok")
+            self.assertEqual(row["execution_status"], "ok")
+            self.assertEqual(
+                row["entry_execution"]["entry_quote_out_amount"],
+                self.EXEC_OUT,
+            )
+            self.assertEqual(
+                row["entry_execution"]["exec_out_amount"],
+                self.EXEC_THRESHOLD,
+            )
+            self.assertAlmostEqual(
+                row["entry_execution"]["entry_fee_sol"], entry_fee
+            )
+            self.assertAlmostEqual(
+                row["entry_execution"]["entry_fee_components"][
+                    "network_fee_sol"
+                ],
+                NETWORK_FEE_SOL,
+            )
+            self.assertEqual(
+                row["entry_execution"]["entry_fee_components"][
+                    "priority_fee_lamports"
+                ],
+                2_000,
+            )
+            self.assertEqual(
+                row["entry_execution"]["entry_fee_components"][
+                    "jito_tip_lamports"
+                ],
+                10_000,
+            )
+            self.assertEqual(
+                row["quoted_exit"]["exit_out_amount"], self.PRIMARY_SELL_OUT
+            )
+            self.assertEqual(
+                row["execution_exit"]["exit_threshold_out_amount"],
+                self._threshold(self.EXEC_SELL_OUT),
+            )
+            self.assertIn("route_plan", row["entry_execution"]["entry_quote"])
+            self.assertEqual(
+                row["model"]["entry_latency_ms"], 0
+            )
+            self.assertEqual(row["model"]["priority_fee_lamports"], 2_000)
+            self.assertEqual(row["model"]["jito_tip_lamports"], 10_000)
+
+    def test_observation_does_not_change_primary_trade_or_balance(self) -> None:
+        with tempfile.TemporaryDirectory() as off_tmp, tempfile.TemporaryDirectory() as on_tmp:
+            def run(tmp: str, enabled: bool) -> tuple[dict, float]:
+                async def scenario() -> tuple[dict, float]:
+                    lane = StreamMigrateLane(
+                        self._config(
+                            tmp,
+                            execution_aware_paper=enabled,
+                            execution_failure_probability=0.0,
+                            execution_max_attempts=1,
+                        ),
+                        {},
+                    )
+                    lane.quotes = self._quotes()
+                    base = int(time.time() * 1000)
+                    with mock.patch(
+                        "stream_lane.execution_aware.sample_entry_latency_ms",
+                        return_value=0,
+                    ):
+                        lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                        lane.handle_raw(
+                            json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                        )
+                        for _ in range(100):
+                            if "MINT" in lane.positions:
+                                break
+                            await asyncio.sleep(0)
+                        await self._drain(lane)
+                        lane.handle_raw(
+                            json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                        )
+                        lane.close_due(base + 60_100)
+                        await self._drain(lane)
+                    trade = dict(lane.trades[0])
+                    trade.pop("entry_ts", None)
+                    trade.pop("exit_ts", None)
+                    trade.pop("trigger_ts", None)
+                    return trade, lane.balance_sol()
+
+                return asyncio.run(scenario())
+
+            off_trade, off_balance = run(off_tmp, False)
+            on_trade, on_balance = run(on_tmp, True)
+            self.assertEqual(on_trade, off_trade)
+            self.assertAlmostEqual(on_balance, off_balance)
+            self.assertFalse((Path(off_tmp) / "execution.jsonl").exists())
+            self.assertTrue((Path(on_tmp) / "execution.jsonl").exists())
+
+    def test_quote_failures_and_retries_are_modeled_with_fees(self) -> None:
+        row_holder: dict = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            lane, row = self._run_closed_trade_async(
+                tmp,
+                failure_probability=1.0,
+                max_attempts=2,
+            )
+            row_holder = row
+            self.assertEqual(row["execution_status"], "execution_failure_exhausted")
+            self.assertEqual(row["quoted_status"], "ok")
+            self.assertIsNotNone(row["quoted_pnl"])
+            self.assertGreater(row["quoted_pnl"], 0.0)
+            attempts = row["entry_execution"]["attempts"]
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(
+                all(
+                    attempt["status"] == "modeled_execution_failure"
+                    for attempt in attempts
+                )
+            )
+            # Failed transactions pay network + priority, not the Jito tip.
+            failed_fee = NETWORK_FEE_SOL + 2_000 / 1_000_000_000
+            self.assertAlmostEqual(
+                row["entry_execution"]["entry_fee_sol"], 2 * failed_fee
+            )
+            self.assertAlmostEqual(
+                row["execution_adjusted_pnl"], -2 * failed_fee
+            )
+            self.assertAlmostEqual(
+                row["execution_adjusted_return"], -(2 * failed_fee) / 0.1
+            )
+            self.assertEqual(len(lane.trades), 1)
+
+    def test_failed_entry_quote_is_recorded_without_nulling_other_metrics(self) -> None:
+        class EntryFails:
+            async def entry_quote(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+            async def exit_quote(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+            async def sell_quote_raw(self, *args, **kwargs):
+                raise QuoteError("quote_no_route", "not indexed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> StreamMigrateLane:
+                lane = StreamMigrateLane(
+                    self._config(tmp, execution_max_attempts=1), {}
+                )
+                # Primary paper entry requires a quote, so open directly to
+                # isolate the execution-aware observer's quote failure path.
+                lane.quotes = EntryFails()
+                base = int(time.time() * 1000)
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=0,
+                ):
+                    pending = PendingEntry(
+                        mint="MINT",
+                        trigger_ts=base,
+                        expires_ts=base + 5_000,
+                        liquidity_sol=40.0,
+                        pool="pump-amm",
+                        mcap_sol=None,
+                        accepted_ts=base + 100,
+                        accepted_notional_sol=0.1,
+                    )
+                    lane.pending[pending.mint] = pending
+                    lane._open(
+                        pending,
+                        base + 100,
+                        1e-6,
+                        entry_quote={"out_amount": self.PRIMARY_OUT},
+                    )
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                    )
+                    lane.close_due(base + 60_100)
+                    await self._drain(lane)
+                return lane
+
+            lane = asyncio.run(scenario())
+            row = json.loads(
+                (Path(tmp) / "execution.jsonl").read_text(encoding="utf-8").strip()
+            )
+            self.assertIsNotNone(row["mark_pnl"])
+            self.assertEqual(row["quoted_status"], "quote_unavailable")
+            self.assertIsNone(row["quoted_pnl"])
+            self.assertEqual(
+                row["execution_status"], "entry_quote_unavailable"
+            )
+            self.assertIsNone(row["execution_adjusted_pnl"])
+            self.assertEqual(row["entry_execution"]["attempts"][0]["status"], "quote_error")
+            self.assertEqual(len(lane.trades), 1)
+
+    def test_non_jupiter_quotes_are_not_accepted_as_actual(self) -> None:
+        class ReplayQuotes:
+            async def entry_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="replay",
+                    in_amount=100_000_000,
+                    out_amount=ExecutionAwarePaperTests.PRIMARY_OUT,
+                    raw={
+                        "outAmount": str(
+                            ExecutionAwarePaperTests.PRIMARY_OUT
+                        )
+                    },
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="replay",
+                    in_amount=1,
+                    out_amount=ExecutionAwarePaperTests.PRIMARY_SELL_OUT,
+                )
+
+            async def sell_quote_raw(self, *args, **kwargs):
+                out = ExecutionAwarePaperTests.PRIMARY_SELL_OUT
+                return FillQuote(
+                    price_sol=1e-6,
+                    source="replay",
+                    in_amount=1,
+                    out_amount=out,
+                    raw={"outAmount": str(out)},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> None:
+                lane = StreamMigrateLane(
+                    self._config(tmp, execution_max_attempts=1), {}
+                )
+                lane.quotes = ReplayQuotes()
+                base = int(time.time() * 1000)
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=0,
+                ):
+                    pending = PendingEntry(
+                        mint="MINT",
+                        trigger_ts=base,
+                        expires_ts=base + 5_000,
+                        liquidity_sol=40.0,
+                        pool="pump-amm",
+                        mcap_sol=None,
+                        accepted_ts=base + 100,
+                        accepted_notional_sol=0.1,
+                    )
+                    lane.pending[pending.mint] = pending
+                    lane._open(
+                        pending,
+                        base + 100,
+                        1e-6,
+                        entry_quote={"out_amount": self.PRIMARY_OUT},
+                    )
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                    )
+                    lane.close_due(base + 60_100)
+                    await self._drain(lane)
+
+            asyncio.run(scenario())
+            row = json.loads(
+                (Path(tmp) / "execution.jsonl").read_text(encoding="utf-8").strip()
+            )
+            self.assertEqual(row["execution_status"], "entry_quote_unavailable")
+            self.assertEqual(
+                row["entry_execution"]["error"], "quote_not_jupiter"
+            )
+            self.assertEqual(row["quoted_status"], "quote_unavailable")
+            self.assertEqual(row["quoted_exit"]["error"], "quote_not_jupiter")
+
+    def test_slippage_override_and_threshold_math(self) -> None:
+        from stream_lane.execution_aware import (
+            OBSERVED_LIVE_ENTRY_LATENCY_MS,
+            quote_threshold_out_amount,
+            sample_entry_latency_ms,
+            tx_fee_components,
+        )
+
+        quote = FillQuote(
+            price_sol=1.0,
+            source="jupiter",
+            in_amount=1,
+            out_amount=1_000_000,
+            raw={"outAmount": "1000000"},
+            slippage_bps=50,
+        )
+        threshold, bps = quote_threshold_out_amount(quote)
+        self.assertEqual(threshold, 995_000)
+        self.assertAlmostEqual(bps, 50.0)
+        threshold, bps = quote_threshold_out_amount(
+            quote, override_slippage_bps=100
+        )
+        self.assertEqual(threshold, 990_000)
+        self.assertAlmostEqual(bps, 100.0)
+        raw_threshold = FillQuote(
+            price_sol=1.0,
+            source="jupiter",
+            in_amount=1,
+            out_amount=1_000_000,
+            raw={
+                "outAmount": "1000000",
+                "otherAmountThreshold": "999000",
+            },
+        )
+        threshold, bps = quote_threshold_out_amount(raw_threshold)
+        self.assertEqual(threshold, 999_000)
+        self.assertAlmostEqual(bps, 10.0)
+
+        fee = tx_fee_components(2_000, 10_000, landed=True)
+        self.assertAlmostEqual(fee["network_fee_sol"], NETWORK_FEE_SOL)
+        self.assertEqual(fee["priority_fee_lamports"], 2_000)
+        self.assertEqual(fee["jito_tip_lamports"], 10_000)
+        self.assertAlmostEqual(
+            fee["total_fee_sol"],
+            NETWORK_FEE_SOL + 0.000002 + 0.000010,
+        )
+        failed = tx_fee_components(2_000, 10_000, landed=False)
+        self.assertEqual(failed["jito_tip_lamports"], 0)
+        self.assertAlmostEqual(
+            failed["total_fee_sol"], NETWORK_FEE_SOL + 0.000002
+        )
+        self.assertAlmostEqual(failed["ata_rent_sol"], ATA_RENT_SOL)
+
+        first = sample_entry_latency_ms("MINT", 1_000, seed=7)
+        again = sample_entry_latency_ms("MINT", 1_000, seed=7)
+        self.assertEqual(first, again)
+        self.assertIn(first, OBSERVED_LIVE_ENTRY_LATENCY_MS)
+        samples = {
+            sample_entry_latency_ms("MINT", ts, seed=7)
+            for ts in range(50)
+        }
+        self.assertGreater(len(samples), 1)
+
+    def test_paper_only_startup_rejections_and_flags(self) -> None:
+        args = build_parser().parse_args([])
+        self.assertFalse(args.execution_aware_paper)
+        self.assertEqual(args.execution_priority_fee_lamports, 2_000)
+        self.assertEqual(args.execution_jito_tip_lamports, 10_000)
+        env_args = build_parser(
+            {
+                "LANE_EXECUTION_AWARE_PAPER": "1",
+                "LANE_EXECUTION_FAILURE_PROBABILITY": "0.25",
+                "LANE_EXECUTION_LATENCY_SEED": "9",
+            }
+        ).parse_args([])
+        self.assertTrue(env_args.execution_aware_paper)
+        self.assertEqual(env_args.execution_failure_probability, 0.25)
+        self.assertEqual(env_args.execution_latency_seed, 9)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--execution-aware-paper",
+                        "--no-quote-checks",
+                        "--run-dir",
+                        tmp,
+                        "--no-notify",
+                        "--status-every-s",
+                        "0",
+                    ]
+                )
+            self.assertIn("requires --quote-checks", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("LIVE_TRADING_ENABLED=1\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--mode",
+                        "live",
+                        "--execute",
+                        "--execution-aware-paper",
+                        "--run-dir",
+                        str(Path(tmp) / "run"),
+                        "--env-file",
+                        str(env_file),
+                        "--no-notify",
+                        "--status-every-s",
+                        "0",
+                    ]
+                )
+            self.assertIn("paper-only", str(raised.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            lane = StreamMigrateLane(cfg, {})
+            plain = StreamMigrateLane(
+                self._config(tmp, execution_aware_paper=False), {}
+            )
+            self.assertEqual(lane.strategy_config(), plain.strategy_config())
+            self.assertNotIn(
+                "execution_aware_paper", lane.strategy_config()
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            quoted = self._quotes()
+            lane = StreamMigrateLane(self._config(tmp), {})
+            lane.quotes = quoted
+
+            async def scenario() -> None:
+                pending = PendingEntry(
+                    mint="MINT",
+                    trigger_ts=1_000,
+                    expires_ts=int(time.time() * 1000) + 60_000,
+                    liquidity_sol=40.0,
+                    pool="pump-amm",
+                    mcap_sol=None,
+                )
+                lane.pending[pending.mint] = pending
+                await lane._quoted_open(pending, 1_000, 1e-6)
+                await self._drain(lane)
+
+            # The lane itself also rejects live mode even if constructed
+            # outside main's validation.
+            with self.assertRaises(ValueError):
+                StreamMigrateLane(
+                    LaneConfig(
+                        run_dir=Path(tmp),
+                        mode="live",
+                        execution_aware_paper=True,
+                        quote_checks=True,
+                    ),
+                    {},
+                )
+            with self.assertRaises(ValueError):
+                StreamMigrateLane(
+                    LaneConfig(
+                        run_dir=Path(tmp),
+                        execution_aware_paper=True,
+                        quote_checks=False,
+                    ),
+                    {},
+                )
+            asyncio.run(scenario())
+            self.assertEqual(len(lane.positions), 1)
+
+    def test_execution_aware_refuses_an_existing_paper_run_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old = StreamMigrateLane(
+                self._config(tmp, execution_aware_paper=False), {}
+            )
+            old.handle_raw(
+                json.dumps(migrate(timestamp=int(time.time() * 1000)))
+            )
+            old.persist_state()
+            restored = StreamMigrateLane(self._config(tmp), {})
+            with self.assertRaises(SystemExit) as raised:
+                restored.load_state(now_ms=int(time.time() * 1000))
+            self.assertIn("fresh --run-dir", str(raised.exception))
+
+    def test_pending_observations_resume_and_rows_deduplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> StreamMigrateLane:
+                lane = StreamMigrateLane(self._config(tmp), {})
+                quotes = self._quotes()
+                lane.quotes = quotes
+                base = int(time.time() * 1000)
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=0,
+                ):
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                    )
+                    # Close normally but withhold the observer to simulate a
+                    # crash between the trade and its execution observation.
+                    with mock.patch.object(
+                        lane,
+                        "_schedule_execution_close",
+                        return_value=None,
+                    ):
+                        lane.close_due(base + 60_100)
+                state = json.loads(
+                    (Path(tmp) / "state.json").read_text(encoding="utf-8")
+                )
+                self.assertIn("execution_pending", state)
+                self.assertIn("execution_entries", state)
+                self.assertFalse((Path(tmp) / "execution.jsonl").exists())
+                await lane.shutdown()
+                return lane
+
+            asyncio.run(scenario())
+            restored = StreamMigrateLane(self._config(tmp), {})
+            restored.quotes = self._quotes()
+
+            async def resume() -> None:
+                restored.load_state(now_ms=int(time.time() * 1000))
+                self.assertEqual(len(restored._execution_pending), 1)
+                restored._resume_execution_paper()
+                await self._drain(restored)
+
+            asyncio.run(resume())
+            rows = [
+                json.loads(line)
+                for line in (Path(tmp) / "execution.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertIsNotNone(rows[0]["quoted_pnl"])
+            self.assertIsNotNone(rows[0]["execution_adjusted_pnl"])
+            # A second restart restores the durable row and does not duplicate.
+            again = StreamMigrateLane(self._config(tmp), {})
+            again.load_state(now_ms=int(time.time() * 1000))
+            self.assertEqual(len(again.execution_trades), 1)
+            self.assertEqual(
+                again.execution_summary()["closed"], 1
+            )
+            self.assertEqual(len(again._execution_pending), 0)
+            again.write_summary(force=True)
+            self.assertEqual(
+                json.loads(
+                    (Path(tmp) / "summary.json").read_text(encoding="utf-8")
+                )["execution_aware"]["closed"],
+                1,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
