@@ -370,6 +370,15 @@ def build_parser(
         ),
     )
     parser.add_argument(
+        "--execution-observer-queue-timeout-s",
+        type=float,
+        default=0.0,
+        help=(
+            "maximum wait for an observer quote slot behind another observer "
+            "request (0 = derive from quote_timeout_s + 2)"
+        ),
+    )
+    parser.add_argument(
         "--max-entry-price-impact-pct",
         type=float,
         default=0.0,
@@ -636,6 +645,9 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
             args.execution_quote_budget_per_trade
         ),
         execution_max_primary_defer_ms=args.execution_max_primary_defer_ms,
+        execution_observer_queue_timeout_s=(
+            args.execution_observer_queue_timeout_s
+        ),
         max_entry_price_impact_pct=args.max_entry_price_impact_pct,
         max_entry_price_gap=args.max_entry_price_gap,
         entry_impact_fallback=args.entry_impact_fallback,
@@ -746,6 +758,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.execution_max_primary_defer_ms < 0:
             raise SystemExit(
                 "--execution-max-primary-defer-ms must be >= 0"
+            )
+        if args.execution_observer_queue_timeout_s < 0:
+            raise SystemExit(
+                "--execution-observer-queue-timeout-s must be >= 0"
             )
     if args.mode == "live" and args.notional_sol > args.live_max_notional_sol:
         raise SystemExit(

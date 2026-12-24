@@ -7079,6 +7079,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
         self.assertEqual(args.execution_max_concurrent_quotes, 1)
         self.assertEqual(args.execution_quote_budget_per_trade, 9)
         self.assertEqual(args.execution_max_primary_defer_ms, 2_000)
+        self.assertEqual(args.execution_observer_queue_timeout_s, 0.0)
         env_args = build_parser(
             {
                 "LANE_EXECUTION_AWARE_PAPER": "1",
@@ -7087,6 +7088,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 "LANE_EXECUTION_MAX_CONCURRENT_QUOTES": "2",
                 "LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE": "6",
                 "LANE_EXECUTION_MAX_PRIMARY_DEFER_MS": "1500",
+                "LANE_EXECUTION_OBSERVER_QUEUE_TIMEOUT_S": "3",
             }
         ).parse_args([])
         self.assertTrue(env_args.execution_aware_paper)
@@ -7095,6 +7097,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
         self.assertEqual(env_args.execution_max_concurrent_quotes, 2)
         self.assertEqual(env_args.execution_quote_budget_per_trade, 6)
         self.assertEqual(env_args.execution_max_primary_defer_ms, 1_500)
+        self.assertEqual(env_args.execution_observer_queue_timeout_s, 3.0)
 
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(SystemExit) as raised:
@@ -7428,6 +7431,15 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             self.assertEqual(row["model"]["observer_slippage_bps"], 50)
             self.assertEqual(row["model"]["max_concurrent_quotes"], 1)
             self.assertEqual(row["model"]["quote_budget_per_trade"], 9)
+            # Queue wait is recorded separately from Jupiter request latency.
+            self.assertIsNotNone(
+                row["entry_execution"]["attempts"][0]["queue_wait_ms"]
+            )
+            self.assertIsNotNone(
+                row["execution_exit"]["result"]["attempts"][0][
+                    "queue_wait_ms"
+                ]
+            )
             self.assertEqual(len(lane.trades), 1)
 
     def test_observer_quote_budget_is_not_a_zero_fill(self) -> None:
@@ -7514,15 +7526,14 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 self.assertEqual(called, [])
             finally:
                 lane._primary_quote_exit()
-            self.assertEqual(
-                await lane._execution_quote_request(
-                    key="MINT:1",
-                    phase="test",
-                    factory=factory,
-                    timeout_s=1.0,
-                ),
-                "quoted",
+            success_result, success_wait = await lane._execution_quote_request(
+                key="MINT:1",
+                phase="test",
+                factory=factory,
+                timeout_s=1.0,
             )
+            self.assertEqual(success_result, "quoted")
+            self.assertGreaterEqual(success_wait, 0.0)
             self.assertEqual(called, ["request"])
             with self.assertRaises(ExecutionQuoteDeferred) as raised:
                 await lane._execution_quote_request(
@@ -7536,12 +7547,14 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             )
             self.assertEqual(called, ["request"])
 
-            # A held observer slot makes a second trade's observer defer.
+            # A held observer slot makes a second trade's observer defer
+            # under the separate (short) queue-wait policy.
             concurrency_lane = StreamMigrateLane(
                 self._config(
                     tmp,
                     execution_max_concurrent_quotes=1,
                     execution_max_primary_defer_ms=30,
+                    execution_observer_queue_timeout_s=0.05,
                 ),
                 {},
             )
@@ -7648,6 +7661,64 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 )
 
             asyncio.run(scenario())
+
+    def test_observer_queue_wait_is_separate_from_primary_defer(self) -> None:
+        from stream_lane.execution_aware import ExecutionQuoteDeferred
+
+        async def scenario(tmp: str) -> None:
+            lane = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_max_concurrent_quotes=1,
+                    execution_max_primary_defer_ms=20,
+                    execution_observer_queue_timeout_s=2.0,
+                    execution_quote_budget_per_trade=4,
+                ),
+                {},
+            )
+            order: list[str] = []
+
+            async def slow_factory() -> str:
+                order.append("first-start")
+                await asyncio.sleep(0.3)
+                order.append("first-end")
+                return "first"
+
+            async def fast_factory() -> str:
+                order.append("second-start")
+                return "second"
+
+            first = asyncio.create_task(
+                lane._execution_quote_request(
+                    key="A:1",
+                    phase="test",
+                    factory=slow_factory,
+                    timeout_s=2.0,
+                )
+            )
+            await asyncio.sleep(0.02)
+            started = time.monotonic()
+            second = await lane._execution_quote_request(
+                key="B:1",
+                phase="test",
+                factory=fast_factory,
+                timeout_s=2.0,
+            )
+            elapsed = time.monotonic() - started
+            first_result = await first
+            # The second observer waited for the first to release the slot
+            # (0.3 s) instead of timing out after the 20 ms primary defer.
+            self.assertEqual(second[0], "second")
+            self.assertGreaterEqual(elapsed, 0.25)
+            self.assertEqual(
+                order, ["first-start", "first-end", "second-start"]
+            )
+            self.assertEqual(first_result[0], "first")
+            self.assertGreaterEqual(first_result[1], 0.0)
+            self.assertGreaterEqual(second[1], 250.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
 
     def test_summary_denominator_includes_all_primary_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

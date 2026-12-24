@@ -293,11 +293,16 @@ a dedicated concurrency limit (`LANE_EXECUTION_MAX_CONCURRENT_QUOTES`, default
 1) and per-trade request budget
 (`LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE`, default 9), and yields for up to
 `LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (default 2000) while a primary
-entry/round-trip/exit quote is active. Each observer attempt is pinned to one
+entry/round-trip/exit quote is active. Waiting behind another observer request
+uses a separate queue timeout (`LANE_EXECUTION_OBSERVER_QUEUE_TIMEOUT_S`, 0 =
+`quote_timeout_s + 2`), so a queued observer is not cut off merely because the
+primary-defer interval elapsed. Each observer attempt is pinned to one
 slippage tolerance and one provider attempt, so retries do not multiply
 through the provider's slippage ladder. A skipped request is recorded with
 status `quote_budget_exhausted`, `deferred_for_primary_quote` or
 `observer_quote_concurrency_timeout` and null PnL, never as a zero fill.
+`queue_wait_ms` is recorded per attempt, separately from Jupiter request
+latency.
 
 `summary.json["execution_aware"]` reports sums alongside completion coverage.
 Coverage denominators are all primary closed trades: `primary_closed`
@@ -306,7 +311,9 @@ Coverage denominators are all primary closed trades: `primary_closed`
 `observation_coverage_pct`, `quoted_closed`, `execution_closed`,
 `execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
 `execution_expected_coverage_pct`, `incomplete_trades`,
-`incomplete_primary_closed`, unresolved pending entry counts, status counts,
+`incomplete_primary_closed`, unresolved pending entry counts, status counts
+(including `execution_expected_skipped_statuses`, so an expected-output
+failure is visible separately even when the conservative path succeeded),
 `failure_modeling_enabled` and `result_scope`. Evaluate coverage and skipped
 statuses together with aggregate PnL; incomplete observations are not silently
 treated as fills.
@@ -321,7 +328,9 @@ Useful environment flags (all off/neutral by default in `.env.example`):
 `LANE_EXECUTION_SLIPPAGE_BPS` (0 = quote threshold),
 `LANE_EXECUTION_MAX_CONCURRENT_QUOTES` (1),
 `LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE` (9),
-`LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (2000). Use a new run directory
+`LANE_EXECUTION_MAX_PRIMARY_DEFER_MS` (2000),
+`LANE_EXECUTION_OBSERVER_QUEUE_TIMEOUT_S` (0 = `quote_timeout_s + 2`). Use a new
+run directory
 for each validation run; do not reuse or edit old canary/paper run directories.
 Enabling execution-aware mode on a directory whose `state.json` was written by
 the normal paper lane is refused (`fresh --run-dir` required).

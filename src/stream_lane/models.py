@@ -87,6 +87,11 @@ class LaneConfig:
     execution_max_concurrent_quotes: int = 1
     execution_quote_budget_per_trade: int = 9
     execution_max_primary_defer_ms: int = 2_000
+    # Separate observer queue policy: how long an observer may wait behind
+    # another observer request before timing out. 0 derives it from
+    # ``quote_timeout_s + 2`` (the worst case a slot-holder can run), so the
+    # primary-defer interval never caps observer-queue waiting.
+    execution_observer_queue_timeout_s: float = 0.0
     # v3 live-parity guards. 0 disables each guard, which is the v2 behaviour.
     # Reject a buy route whose own impact estimate is economically void, or one
     # that prices a different market from the feed print we signalled.

@@ -10,16 +10,19 @@ version = 1
 # in the signals_trading_vector repository). It records mark_pnl, quoted_pnl,
 # execution_adjusted_pnl and execution_expected_pnl side by side in
 # execution.jsonl using actual Jupiter quotes, sampled live entry and exit
-# latency, executable slippage thresholds, live-style fees/failures/retries and
-# restart-safe unavailable statuses. It does not change primary paper entries,
-# exits, marks, skips, balance or the strategy fingerprint.
+# latency, executable slippage thresholds, live-style fees and retries and
+# restart-safe unavailable statuses. On-chain failure modeling is disabled
+# (--execution-failure-probability 0), so label results "execution-aware,
+# without modeled on-chain failures". Observer quote traffic is isolated from
+# the primary quote path. It does not change primary paper entries, exits,
+# marks, skips, balance or the strategy fingerprint.
 #
 # Keep all live apps stopped while this paper lane runs: only one process may
 # share the PumpAPI websocket and Jupiter quote account on this host.
 
 [[apps]]
 name = "stream-migrate-execution-aware-paper"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --execution-aware-paper --quote-checks --entry-quote-required --execution-latency-seed 0 --execution-priority-fee-lamports 2000 --execution-jito-tip-lamports 10000 --execution-failure-probability 0 --execution-max-attempts 3 --execution-retry-delay-ms 500 --execution-slippage-bps 0 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/paper/stream_migrate_execution_aware_20261224_restart_safe"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --execution-aware-paper --quote-checks --entry-quote-required --execution-latency-seed 0 --execution-priority-fee-lamports 2000 --execution-jito-tip-lamports 10000 --execution-failure-probability 0 --execution-max-attempts 3 --execution-retry-delay-ms 500 --execution-slippage-bps 0 --execution-max-concurrent-quotes 1 --execution-quote-budget-per-trade 9 --execution-max-primary-defer-ms 2000 --execution-observer-queue-timeout-s 0 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/paper/stream_migrate_execution_aware_20261224_quote_isolated"
 cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
 restart_policy = "always"
 max_restarts = 100

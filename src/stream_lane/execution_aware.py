@@ -416,6 +416,13 @@ class ExecutionAwareMixin:
     ) -> None:
         """Acquire observer concurrency/budget, yielding to primary quotes.
 
+        Primary-quote priority and observer-queue waiting are two separate
+        policies. ``execution_max_primary_defer_ms`` bounds how long the
+        observer waits while a primary quote operation is active; the observer
+        semaphore wait has its own queue timeout (``quote_timeout_s + 2`` by
+        default) so a queued request is not cut off merely because the
+        primary-defer interval elapsed.
+
         Raises :class:`ExecutionQuoteDeferred` without consuming budget when
         the observer must yield or its request budget is exhausted.
         """
@@ -424,26 +431,24 @@ class ExecutionAwareMixin:
         defer_s = max(
             0, int(self.config.execution_max_primary_defer_ms)
         ) / 1000.0
-        deadline = time.monotonic() + defer_s
-        while self._execution_primary_quote_busy():
-            if time.monotonic() >= deadline:
-                raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
-            await asyncio.sleep(0.005)
+        defer_deadline = time.monotonic() + defer_s
+        queue_timeout_s = self._execution_observer_queue_timeout_s()
         semaphore = self._execution_quote_semaphore_for_loop()
         while True:
-            remaining = deadline - time.monotonic()
-            wait_s = max(0.05, remaining) if defer_s > 0 else 0.05
+            while self._execution_primary_quote_busy():
+                if time.monotonic() >= defer_deadline:
+                    raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
+                await asyncio.sleep(0.005)
             try:
-                await asyncio.wait_for(semaphore.acquire(), timeout=wait_s)
+                await asyncio.wait_for(
+                    semaphore.acquire(), timeout=queue_timeout_s
+                )
             except asyncio.TimeoutError as exc:
                 raise ExecutionQuoteDeferred(
                     EXECUTION_QUOTE_CONCURRENCY_TIMEOUT
                 ) from exc
             if self._execution_primary_quote_busy():
                 semaphore.release()
-                if time.monotonic() >= deadline:
-                    raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
-                await asyncio.sleep(0.005)
                 continue
             if not self._consume_execution_quote_budget(key):
                 semaphore.release()
@@ -457,6 +462,18 @@ class ExecutionAwareMixin:
         semaphore = self._execution_quote_semaphore
         if semaphore is not None:
             semaphore.release()
+
+    def _execution_observer_queue_timeout_s(self) -> float:
+        """Observer-queue wait bound, separate from the primary-defer policy.
+
+        The default derives from ``quote_timeout_s + 2`` because that is the
+        longest a slot-holding observer request can run; an explicitly
+        configured value overrides it.
+        """
+        configured = float(self.config.execution_observer_queue_timeout_s or 0.0)
+        if configured > 0:
+            return configured
+        return max(1.0, float(self.config.quote_timeout_s or 0.0) + 2.0)
 
     def _execution_observer_slippage_bps(self) -> int:
         """Pin observer requests to one tolerance to avoid ladder fan-out."""
@@ -479,13 +496,20 @@ class ExecutionAwareMixin:
         phase: str,
         factory: Any,
         timeout_s: float,
-    ) -> Any:
-        """Run one actual observer quote request inside the isolated budget."""
+    ) -> tuple[Any, float]:
+        """Run one actual observer quote request inside the isolated budget.
+
+        Returns ``(result, queue_wait_ms)`` so observer-queue waiting is
+        measured separately from the Jupiter request latency.
+        """
+        started_wait = time.monotonic()
         await self._acquire_execution_quote_slot(key, phase)
+        queue_wait_ms = round((time.monotonic() - started_wait) * 1000, 1)
         try:
-            return await asyncio.wait_for(factory(), timeout=timeout_s)
+            result = await asyncio.wait_for(factory(), timeout=timeout_s)
         finally:
             self._release_execution_quote_slot()
+        return result, queue_wait_ms
 
     async def _execution_primary_quote_result(
         self, key: str
@@ -732,8 +756,9 @@ class ExecutionAwareMixin:
 
             for attempt in range(1, max_attempts + 1):
                 started = time.monotonic()
+                queue_wait_ms: float | None = None
                 try:
-                    quote = await self._execution_quote_request(
+                    quote, queue_wait_ms = await self._execution_quote_request(
                         key=key,
                         phase="entry",
                         factory=lambda: self.quotes.entry_quote(
@@ -752,6 +777,7 @@ class ExecutionAwareMixin:
                             "status": exc.reason,
                             "error": exc.reason,
                             "ms": round((time.monotonic() - started) * 1000, 1),
+                            "queue_wait_ms": queue_wait_ms,
                         }
                     )
                     break
@@ -763,6 +789,7 @@ class ExecutionAwareMixin:
                             "status": "quote_error",
                             "error": last_error,
                             "ms": round((time.monotonic() - started) * 1000, 1),
+                            "queue_wait_ms": queue_wait_ms,
                         }
                     )
                     if attempt < max_attempts and retry_s > 0:
@@ -812,6 +839,7 @@ class ExecutionAwareMixin:
                 summary = quote_audit(quote)
                 summary["attempt"] = attempt
                 summary["ms"] = round((time.monotonic() - started) * 1000, 1)
+                summary["queue_wait_ms"] = queue_wait_ms
                 if modeled_failure:
                     fee = tx_fee_components(priority, tip, landed=False)
                     failed_fees_sol += float(fee["total_fee_sol"])
@@ -842,6 +870,7 @@ class ExecutionAwareMixin:
                             "status": "quote_error",
                             "error": last_error,
                             "quote": summary,
+                            "queue_wait_ms": queue_wait_ms,
                         }
                     )
                     if attempt < max_attempts and retry_s > 0:
@@ -1052,8 +1081,9 @@ class ExecutionAwareMixin:
 
         for attempt in range(1, max_attempts + 1):
             started = time.monotonic()
+            queue_wait_ms: float | None = None
             try:
-                quote = await self._execution_quote_request(
+                quote, queue_wait_ms = await self._execution_quote_request(
                     key=key,
                     phase=phase,
                     factory=lambda: self.quotes.sell_quote_raw(
@@ -1072,6 +1102,7 @@ class ExecutionAwareMixin:
                         "status": exc.reason,
                         "error": exc.reason,
                         "ms": round((time.monotonic() - started) * 1000, 1),
+                        "queue_wait_ms": queue_wait_ms,
                     }
                 )
                 break
@@ -1083,6 +1114,7 @@ class ExecutionAwareMixin:
                         "status": "quote_error",
                         "error": last_error,
                         "ms": round((time.monotonic() - started) * 1000, 1),
+                        "queue_wait_ms": queue_wait_ms,
                     }
                 )
                 if attempt < max_attempts and retry_s > 0:
@@ -1120,6 +1152,7 @@ class ExecutionAwareMixin:
             summary = quote_audit(quote)
             summary["attempt"] = attempt
             summary["ms"] = round((time.monotonic() - started) * 1000, 1)
+            summary["queue_wait_ms"] = queue_wait_ms
 
             modeled_failure = (
                 model_failures
@@ -2025,6 +2058,9 @@ class ExecutionAwareMixin:
                     "quote_budget_per_trade": int(
                         self.config.execution_quote_budget_per_trade
                     ),
+                    "observer_queue_timeout_s": float(
+                        self._execution_observer_queue_timeout_s()
+                    ),
                     "quote_requests_used": int(
                         self._execution_quote_budget_used(key)
                     ),
@@ -2234,6 +2270,13 @@ class ExecutionAwareMixin:
                 if r.get("quoted_status") is not None
             }
         )
+        expected_statuses = sorted(
+            {
+                str(r.get("execution_expected_status"))
+                for r in rows
+                if r.get("execution_expected_status") is not None
+            }
+        )
         return {
             "primary_closed": primary_closed,
             # ``closed`` historically named observation rows. Keep it aligned
@@ -2300,5 +2343,13 @@ class ExecutionAwareMixin:
                     1 for r in rows if r.get("quoted_status") == status
                 )
                 for status in quoted_statuses
+            },
+            "execution_expected_skipped_statuses": {
+                status: sum(
+                    1
+                    for r in rows
+                    if r.get("execution_expected_status") == status
+                )
+                for status in expected_statuses
             },
         }
