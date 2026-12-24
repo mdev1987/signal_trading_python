@@ -37,7 +37,7 @@ from paper_bot.execution import (
 )
 from paper_bot.models import FillQuote
 from paper_bot.notifier import TelegramReporter
-from paper_bot.quotes import JupiterQuoteProvider, QuoteError
+from paper_bot.quotes import JupiterQuoteProvider, QuoteError, slippage_ladder
 
 from .constants import (
     CANARY_V8,
@@ -89,7 +89,7 @@ __all__ = [
     "direct_sell_quote", "snapshot_from_event", "ATA_RENT_SOL", "NETWORK_FEE_SOL",
     "LiveExecutionConfig", "LiveExecutionError", "LiveFill", "LiveSolanaExecutor",
     "PreparedOrder", "live_config_from_env", "FillQuote", "TelegramReporter",
-    "JupiterQuoteProvider", "QuoteError", "CANARY_V8", "DEFAULT_POOLS",
+    "JupiterQuoteProvider", "QuoteError", "slippage_ladder", "CANARY_V8", "DEFAULT_POOLS",
     "DEFAULT_URL", "LIVE_STRATEGY_KEYS", "LOGGER", "MAX_PRINT_HISTORY",
     "RETURN_CAP", "STRATEGY_KEYS", "WSOL_MINT", "FilterRecorder", "_DIVIDER",
     "_REASON_LABELS", "_balance_line", "_duration", "_mint_short", "_pct",

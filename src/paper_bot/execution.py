@@ -65,6 +65,33 @@ RPC_MAX_SUPPORTED_TRANSACTION_VERSION = 1
 # Marks the live path in logs and reports without exposing key material.
 LIVE_QUOTE_SOURCE = "jupiter_live"
 
+# RPC/transport failures during ATA maintenance that can succeed on a bounded
+# retry with a fresh blockhash. Permanent configuration errors are excluded.
+TRANSIENT_CLOSE_REASONS = frozenset(
+    {
+        "live_rpc_error",
+        "live_rpc_timeout",
+        "live_rpc_network",
+        "live_rpc_http",
+        "live_rpc_json",
+        "live_rpc_blockhash",
+        "live_rpc_send",
+        "live_rpc_token_balance",
+    }
+)
+
+
+def is_transient_close_reason(reason: str | None) -> bool:
+    """Return True when an ATA close failure is worth retrying."""
+    return reason in TRANSIENT_CLOSE_REASONS
+
+
+# Bounded retries for ATA maintenance. Every retry builds and signs a fresh
+# transaction/blockhash, so an expired blockhash or a transient RPC rejection
+# cannot leave the rent locked after an otherwise successful sale.
+CLOSE_ACCOUNT_ATTEMPTS = 3
+CLOSE_ACCOUNT_RETRY_DELAY_S = 0.25
+
 
 # Jupiter /order errorCode values that will not change by retrying the exact
 # same request. "Inner terminal" short-circuits the retry loop at one
@@ -244,6 +271,10 @@ class CloseResult:
     # Net wallet movement: refund minus fee.
     net_sol: float | None = None
     detail: str | None = None
+    # Stable machine-readable failure reason, when one is known.
+    reason: str | None = None
+    # How many RPC attempts were spent on this result.
+    attempts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,18 +522,43 @@ class LiveSolanaExecutor:
         if self.config.allowlist and mint not in self.config.allowlist:
             raise LiveExecutionError("live_mint_not_allowlisted", mint)
 
-    async def _order(self, params: dict[str, str], *, action: str) -> dict[str, Any]:
+    async def _order(
+        self,
+        params: dict[str, str],
+        *,
+        action: str,
+        slippage_bps: int | None = None,
+    ) -> dict[str, Any]:
         """Build a signed order, widening slippage when no route is found.
 
         The inner builder retries transient transport failures at one
         tolerance; this outer loop tries the tolerance ladder. Every live entry
         and exit goes through here, so neither can be dropped merely because
-        the configured 50 bps did not route a seconds-old pool.
+        the configured 50 bps did not route a seconds-old pool. An explicit
+        ``slippage_bps`` starts at a pre-registered ladder level (used to
+        escalate an exit after an on-chain slippage failure).
         """
+        configured_base = max(0, int(self.config.slippage_bps))
+        ladder = slippage_ladder(
+            configured_base, self.config.max_slippage_bps
+        )
+        if slippage_bps is None:
+            levels = ladder
+        else:
+            try:
+                requested = int(slippage_bps)
+            except (TypeError, ValueError) as exc:
+                raise LiveExecutionError(
+                    "live_slippage_invalid", f"invalid slippage: {slippage_bps!r}"
+                ) from exc
+            if requested not in ladder:
+                raise LiveExecutionError(
+                    "live_slippage_invalid",
+                    f"{requested} bps is not in the live ladder {list(ladder)}",
+                )
+            levels = tuple(bps for bps in ladder if bps >= requested)
         last_error: LiveExecutionError | None = None
-        for bps in slippage_ladder(
-            self.config.slippage_bps, self.config.max_slippage_bps
-        ):
+        for bps in levels:
             try:
                 payload = await self._order_once(
                     {**params, "slippageBps": str(bps)}, action=action
@@ -524,7 +580,7 @@ class LiveSolanaExecutor:
                     f"{type(exc).__name__}: {exc}",
                 ) from exc
             payload["_slippage_bps"] = bps
-            if bps != self.config.slippage_bps:
+            if bps != levels[0]:
                 LOGGER.warning(
                     "Jupiter %s needed %d bps (configured %d)",
                     action,
@@ -857,6 +913,7 @@ class LiveSolanaExecutor:
         raw_amount: int,
         *,
         decimals: int | None = None,
+        slippage_bps: int | None = None,
     ) -> PreparedOrder:
         """Quote a sell of the exact raw token amount the buy returned."""
         try:
@@ -871,6 +928,7 @@ class LiveSolanaExecutor:
                     "swapMode": "ExactIn",
                 },
                 action="exit",
+                slippage_bps=slippage_bps,
             )
             token_decimals = await self._decimals(mint, decimals)
             return self._prepared_from_order(
@@ -1196,78 +1254,141 @@ class LiveSolanaExecutor:
                 "live_close_failed", f"{type(exc).__name__}: {exc}"
             ) from exc
 
+    @staticmethod
+    def _close_failure(exc: BaseException) -> tuple[str, str]:
+        """Return a stable reason and the full (non-secret) error detail."""
+        reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+        detail = str(exc) or reason
+        return reason, detail[:500]
+
     async def close_account_and_confirm(
-        self, mint: str, *, timeout_s: float = 30.0, poll_s: float = 1.0
+        self,
+        mint: str,
+        *,
+        timeout_s: float = 30.0,
+        poll_s: float = 1.0,
+        attempts: int = CLOSE_ACCOUNT_ATTEMPTS,
+        retry_delay_s: float = CLOSE_ACCOUNT_RETRY_DELAY_S,
     ) -> CloseResult:
         """Close an empty ATA, confirm it, and read the real refund.
 
         Idempotent by construction: it checks the token balance first and
         refuses to touch a non-empty account, and a missing account is reported
-        as ``already_closed``. The confirmation loop is bounded; an
-        ``unconfirmed`` result is safe to retry later because the next
-        preflight distinguishes an open account from a closed one.
+        as ``already_closed``. Transient RPC failures are retried up to
+        ``attempts`` times; every attempt rebuys the blockhash and rebuilds the
+        close transaction. A failed/unconfirmed result is safe to retry later
+        because the next preflight distinguishes an open account from a closed
+        one. Failure details and the stable reason are preserved for the
+        journal.
         """
         from rent_reclaim import is_absent_account_error
 
-        try:
-            raw = await self.token_balance_raw(mint)
-        except Exception as exc:  # noqa: BLE001 - maintenance must not crash
-            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
-            return CloseResult(mint=mint, state="failed", detail=reason)
-        if raw > 0:
-            return CloseResult(
-                mint=mint, state="not_empty", detail=f"{raw} raw units"
-            )
-        try:
-            signature = await self.close_token_account(mint)
-        except Exception as exc:  # noqa: BLE001 - maintenance must not crash
-            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
-            if is_absent_account_error(str(exc)):
-                return CloseResult(
-                    mint=mint, state="already_closed", detail=reason
-                )
-            return CloseResult(mint=mint, state="failed", detail=reason)
-
-        deadline = time.monotonic() + max(1.0, timeout_s)
-        status: dict[str, Any] = {"state": "not_found"}
-        while True:
+        max_attempts = max(1, int(attempts))
+        delay = max(0.0, float(retry_delay_s))
+        last: CloseResult | None = None
+        for attempt in range(1, max_attempts + 1):
             try:
-                status = await self.signature_status(signature)
+                raw = await self.token_balance_raw(mint)
             except Exception as exc:  # noqa: BLE001 - maintenance must not crash
-                status = {
-                    "state": "unknown",
-                    "err": str(getattr(exc, "reason", "") or type(exc).__name__),
-                }
-            if status.get("state") in ("confirmed", "failed"):
-                break
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(max(0.2, poll_s))
+                reason, detail = self._close_failure(exc)
+                last = CloseResult(
+                    mint=mint,
+                    state="failed",
+                    detail=detail,
+                    reason=reason,
+                    attempts=attempt,
+                )
+                if is_transient_close_reason(reason) and attempt < max_attempts:
+                    await asyncio.sleep(delay)
+                    continue
+                return last
+            if raw > 0:
+                return CloseResult(
+                    mint=mint,
+                    state="not_empty",
+                    detail=f"{raw} raw units",
+                    reason="not_empty",
+                    attempts=attempt,
+                )
+            try:
+                signature = await self.close_token_account(mint)
+            except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+                reason, detail = self._close_failure(exc)
+                if is_absent_account_error(str(exc)):
+                    return CloseResult(
+                        mint=mint,
+                        state="already_closed",
+                        detail=detail,
+                        reason=reason,
+                        attempts=attempt,
+                    )
+                last = CloseResult(
+                    mint=mint,
+                    state="failed",
+                    detail=detail,
+                    reason=reason,
+                    attempts=attempt,
+                )
+                if is_transient_close_reason(reason) and attempt < max_attempts:
+                    await asyncio.sleep(delay)
+                    continue
+                return last
 
-        if status.get("state") == "failed":
+            deadline = time.monotonic() + max(1.0, timeout_s)
+            status: dict[str, Any] = {"state": "not_found"}
+            while True:
+                try:
+                    status = await self.signature_status(signature)
+                except Exception as exc:  # noqa: BLE001 - maintenance must not crash
+                    reason, detail = self._close_failure(exc)
+                    status = {"state": "unknown", "err": detail}
+                if status.get("state") in ("confirmed", "failed"):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(max(0.2, poll_s))
+
+            if status.get("state") == "failed":
+                detail = str(status.get("err"))
+                if is_absent_account_error(detail):
+                    return CloseResult(
+                        mint=mint,
+                        state="already_closed",
+                        signature=signature,
+                        detail=detail,
+                        reason="live_close_absent",
+                        attempts=attempt,
+                    )
+                return CloseResult(
+                    mint=mint,
+                    state="failed",
+                    signature=signature,
+                    detail=detail,
+                    reason="live_close_failed",
+                    attempts=attempt,
+                )
+            if status.get("state") != "confirmed":
+                return CloseResult(
+                    mint=mint,
+                    state="unconfirmed",
+                    signature=signature,
+                    detail=str(status.get("state")),
+                    reason="live_close_unconfirmed",
+                    attempts=attempt,
+                )
+            fee_sol, refund_sol, net_sol = await self._close_economics(signature)
             return CloseResult(
                 mint=mint,
-                state="failed",
+                state="closed",
                 signature=signature,
-                detail=str(status.get("err")),
+                slot=status.get("slot"),
+                fee_sol=fee_sol,
+                refund_sol=refund_sol,
+                net_sol=net_sol,
+                attempts=attempt,
             )
-        if status.get("state") != "confirmed":
-            return CloseResult(
-                mint=mint,
-                state="unconfirmed",
-                signature=signature,
-                detail=str(status.get("state")),
-            )
-        fee_sol, refund_sol, net_sol = await self._close_economics(signature)
-        return CloseResult(
-            mint=mint,
-            state="closed",
-            signature=signature,
-            slot=status.get("slot"),
-            fee_sol=fee_sol,
-            refund_sol=refund_sol,
-            net_sol=net_sol,
-        )
+        assert last is not None
+        return last
 
     async def _close_economics(
         self, signature: str

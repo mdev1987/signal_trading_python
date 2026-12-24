@@ -19,6 +19,7 @@ from .shared import (
     format_open_message,
     time,
     route_plan_summary,
+    slippage_ladder,
 )
 from .storage import read_jsonl
 
@@ -905,7 +906,7 @@ class LiveExecutionMixin:
                         "signature": broadcast["signature"],
                         "reason": exc.reason,
                         "reconcile": state,
-                        "detail": str(exc)[:240],
+                        "detail": str(exc)[:500],
                         "at": int(time.time() * 1000),
                     }
                 )
@@ -917,10 +918,17 @@ class LiveExecutionMixin:
                     journal_exc,
                 )
             if event == "failed":
+                detail = str(exc)[:500]
                 if failure_out is not None:
                     failure_out["reason"] = exc.reason
+                    failure_out["detail"] = detail
+                    failure_out["state"] = state
                 LOGGER.warning(
-                    "live %s failed for %s (%s)", action, mint, exc.reason
+                    "live %s failed for %s (%s): %s",
+                    action,
+                    mint,
+                    exc.reason,
+                    detail,
                 )
                 return None
             self.live_blocked_reason = f"unresolved_{exc.reason}"
@@ -1198,9 +1206,15 @@ class LiveExecutionMixin:
             # than risk selling twice.
             return
         now_ms = int(time.time() * 1000)
+        retry_s = self.config.live_close_retry_s
+        if (
+            position.exit_last_failure_reason
+            and self.config.live_exit_retry_s > 0
+        ):
+            retry_s = self.config.live_exit_retry_s
         if (
             now_ms - position.exit_last_attempt_ms
-            < self.config.live_close_retry_s * 1000
+            < retry_s * 1000
         ):
             return
         self._live_close_tasks.add(position.mint)
@@ -1223,6 +1237,77 @@ class LiveExecutionMixin:
                 )
 
         task.add_done_callback(_done)
+    def _next_live_exit_slippage(self, position: Position) -> int | None:
+        """Return the next ladder rung for a failed exit, if escalation is on."""
+        if not self.config.live_exit_slippage_escalation:
+            return None
+        ladder = slippage_ladder(
+            self.config.live_slippage_bps,
+            self.config.live_max_slippage_bps,
+        )
+        if not ladder:
+            return None
+        current = (
+            int(position.exit_slippage_bps)
+            if position.exit_slippage_bps is not None
+            else int(self.config.live_slippage_bps)
+        )
+        if current not in ladder:
+            # A persisted rung outside the frozen ladder (for example after a
+            # manual config edit) moves to the widest allowed rung.
+            return ladder[-1]
+        index = ladder.index(current)
+        if index >= len(ladder) - 1:
+            return ladder[-1]
+        return ladder[index + 1]
+    def _note_live_exit_failure(
+        self, position: Position, failure: dict[str, str]
+    ) -> None:
+        """Persist a definitive exit failure and widen the next exit quote."""
+        reason = failure.get("reason")
+        position.exit_last_failure_reason = reason
+        escalated = self._next_live_exit_slippage(position)
+        if escalated is not None:
+            position.exit_slippage_bps = escalated
+        try:
+            self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - exit state best effort
+            LOGGER.warning(
+                "live exit failure persist failed for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
+        LOGGER.warning(
+            "live exit failure for %s (%s): %s; next slippage=%s bps retry=%s s",
+            position.mint,
+            reason,
+            (failure.get("detail") or "")[:160],
+            (
+                position.exit_slippage_bps
+                if position.exit_slippage_bps is not None
+                else self.config.live_slippage_bps
+            ),
+            (
+                self.config.live_exit_retry_s
+                if self.config.live_exit_retry_s > 0
+                else self.config.live_close_retry_s
+            ),
+        )
+    def _clear_live_exit_failure(self, position: Position) -> None:
+        """Drop fast-retry state after an attempt that was not definitive."""
+        if position.exit_last_failure_reason is None:
+            return
+        position.exit_last_failure_reason = None
+        try:
+            self.persist_state()
+        except Exception as exc:  # noqa: BLE001 - exit state best effort
+            LOGGER.warning(
+                "live exit failure clear persist failed for %s: %s: %s",
+                position.mint,
+                type(exc).__name__,
+                exc,
+            )
     async def _close_live(self, position: Position, reason: str = "horizon") -> None:
         """Prepare, execute and book one live position exit with retry/alert handling."""
         if self.live is None:
@@ -1262,6 +1347,7 @@ class LiveExecutionMixin:
                     position.mint,
                     exc.reason,
                 )
+                self._clear_live_exit_failure(position)
                 return
             except Exception as exc:  # noqa: BLE001 - position stays on book
                 LOGGER.warning(
@@ -1271,6 +1357,7 @@ class LiveExecutionMixin:
                     type(exc).__name__,
                     exc,
                 )
+                self._clear_live_exit_failure(position)
                 return
         if not raw_amount:
             self.skips["live_exit_no_amount"] += 1
@@ -1278,6 +1365,7 @@ class LiveExecutionMixin:
                 "live exit has no token amount for %s; position kept",
                 position.mint,
             )
+            self._clear_live_exit_failure(position)
             return
         try:
             raw_units = int(raw_amount)
@@ -1289,10 +1377,13 @@ class LiveExecutionMixin:
                 position.mint,
                 raw_amount,
             )
+            self._clear_live_exit_failure(position)
             return
         try:
             prepared = await self.live.prepare_sell_raw(
-                position.mint, raw_units
+                position.mint,
+                raw_units,
+                slippage_bps=position.exit_slippage_bps,
             )
         except LiveExecutionError as exc:
             self.skips["live_exit_prepare_failed"] += 1
@@ -1301,6 +1392,7 @@ class LiveExecutionMixin:
                 position.mint,
                 exc.reason,
             )
+            self._clear_live_exit_failure(position)
             return
         except Exception as exc:  # noqa: BLE001 - keep position, retry later
             self.skips["live_exit_prepare_failed"] += 1
@@ -1310,10 +1402,15 @@ class LiveExecutionMixin:
                 type(exc).__name__,
                 exc,
             )
+            self._clear_live_exit_failure(position)
             return
+        failure: dict[str, str] = {}
         try:
             fill = await self._execute_live_prepared(
-                prepared, action="exit", mint=position.mint
+                prepared,
+                action="exit",
+                mint=position.mint,
+                failure_out=failure,
             )
         except Exception as exc:  # noqa: BLE001 - exit task must not crash
             self.skips["live_exit_execute_failed"] += 1
@@ -1323,8 +1420,13 @@ class LiveExecutionMixin:
                 type(exc).__name__,
                 exc,
             )
+            self._clear_live_exit_failure(position)
             return
         if fill is None:
+            if failure.get("reason"):
+                self._note_live_exit_failure(position, failure)
+            else:
+                self._clear_live_exit_failure(position)
             return
         if position.mint in self.positions:
             try:
@@ -1413,26 +1515,45 @@ class LiveExecutionMixin:
     def _pending_reclaim_mints(self) -> list[str]:
         """Mints from completed trades that have no terminal reclaim row.
 
-        A crash between the sell and the reclaim leaves the ATA open. On the
-        next start the flag re-queues those mints, skipping any mint whose
-        journal already records a close, a skip or a failure, and any mint that
-        is still an open position. The close itself re-checks the balance.
+        A crash between the sell and the reclaim leaves the ATA open, and a
+        failed/unconfirmed reclaim leaves the rent locked. On the next start
+        the flag re-queues those mints, skipping only a confirmed close, a
+        terminal skip (``already_closed``/``not_empty``) or a mint that is
+        still an open position. The close itself re-checks the balance.
         """
         if not self.config.live_reclaim_ata_rent:
             return []
-        done: set[str] = set()
+        latest: dict[str, dict[str, Any]] = {}
         if self.intents_path.exists():
             try:
                 rows = list(read_jsonl(self.intents_path))
             except OSError:
                 rows = []
             for row in rows:
-                if row.get("event") in (
+                event = row.get("event")
+                mint = str(row.get("mint") or "")
+                if not mint:
+                    continue
+                if event in (
                     "ata_closed",
                     "ata_close_skipped",
                     "ata_close_failed",
                 ):
-                    done.add(str(row.get("mint") or ""))
+                    latest[mint] = row
+        done: set[str] = set()
+        for mint, row in latest.items():
+            event = row.get("event")
+            state = row.get("state")
+            # Failed/unconfirmed rows stay pending so a restart retries the
+            # reclaim; only a confirmed close or a deliberate skip is terminal.
+            if event == "ata_closed":
+                done.add(mint)
+            elif event == "ata_close_skipped" and state in (
+                None,
+                "already_closed",
+                "not_empty",
+            ):
+                done.add(mint)
         pending: list[str] = []
         for trade in self.trades:
             mint = str(trade.get("mint") or "")
@@ -1451,15 +1572,26 @@ class LiveExecutionMixin:
                 mint, timeout_s=max(1.0, self.config.live_stop_close_s)
             )
         except Exception as exc:  # noqa: BLE001 - maintenance must not crash
-            LOGGER.warning("ata reclaim failed for %s: %s", mint, exc)
+            reason = str(getattr(exc, "reason", "") or type(exc).__name__)
+            detail = str(exc) or reason
+            LOGGER.warning(
+                "ata reclaim failed for %s (%s): %s", mint, reason, detail
+            )
             try:
                 self._append_intent(
                     {
                         "event": "ata_close_failed",
                         "mint": mint,
-                        "reason": str(
-                            getattr(exc, "reason", "") or type(exc).__name__
-                        ),
+                        "state": "failed",
+                        "signature": None,
+                        "slot": None,
+                        "fee_sol": None,
+                        "refund_sol": None,
+                        "net_sol": None,
+                        "refund_known": False,
+                        "reason": reason,
+                        "detail": detail[:500],
+                        "attempts": 0,
                         "at": now,
                     }
                 )
@@ -1470,10 +1602,14 @@ class LiveExecutionMixin:
                     journal_exc,
                 )
             return
+        if result.state == "closed":
+            event = "ata_closed"
+        elif result.state in ("already_closed", "not_empty"):
+            event = "ata_close_skipped"
+        else:
+            event = "ata_close_failed"
         row = {
-            "event": (
-                "ata_closed" if result.state == "closed" else "ata_close_skipped"
-            ),
+            "event": event,
             "mint": mint,
             "state": result.state,
             "signature": result.signature,
@@ -1482,7 +1618,9 @@ class LiveExecutionMixin:
             "refund_sol": result.refund_sol,
             "net_sol": result.net_sol,
             "refund_known": result.refund_sol is not None,
+            "reason": result.reason,
             "detail": result.detail,
+            "attempts": result.attempts,
             "at": int(time.time() * 1000),
         }
         try:

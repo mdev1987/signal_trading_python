@@ -67,6 +67,10 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
     # silently change its entry retry cadence or its exit-horizon anchor.
     "live_entry_retry_s",
     "live_exit_from_signal",
+    # Exit retry/slippage controls added for the v5 small preset. 0/False keep
+    # the earlier frozen presets' fixed exit retry delay and tolerance.
+    "live_exit_retry_s",
+    "live_exit_slippage_escalation",
 )
 
 
@@ -141,6 +145,10 @@ CANARY_V8: dict[str, Any] = {
     # these only in a new pre-registration and run directory.
     "live_entry_retry_s": 0.4,
     "live_exit_from_signal": False,
+    # Exit retry/slippage escalation stays off in the original canary and its
+    # printcap10 descendants; only the v5 small preset turns it on.
+    "live_exit_retry_s": 0.0,
+    "live_exit_slippage_escalation": False,
 }
 
 
@@ -209,4 +217,25 @@ CANARY_V8_PRINTCAP10_SMALL_V4: dict[str, Any] = {
     "live_max_entry_premium_pct": 0.15,
     "live_entry_retry_s": 0.15,
     "live_exit_from_signal": True,
+}
+
+
+# Small-size v8-printcap10 live canary v5. Supersedes
+# CANARY_V8_PRINTCAP10_SMALL_V4 (2 closed live trades, 0W/2L, stopped by the
+# operator after review; kept on record and never resumed or pooled). Same
+# 0.04 SOL size, 500..1000 bps ladder, Metis / Pump.fun Amm route policy,
+# +15% entry-premium cap, 150 ms entry retry and signal-anchored exit horizon,
+# with two live exit-robustness changes from the v4 review:
+#   - retry a definitive exit execution failure (for example an on-chain
+#     ``live_swap_failed`` with ``Slippage tolerance exceeded``) after 500 ms
+#     instead of waiting the full 5 s close interval;
+#   - escalate the exit order tolerance from 500 bps to the next ladder rung
+#     (1000 bps) after that definitive failure, persisted on the position.
+# ATA close maintenance also gains bounded transient-RPC retries in the
+# executor and failed/unconfirmed reclaims are retried on restart.
+# See docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V5.md.
+CANARY_V8_PRINTCAP10_SMALL_V5: dict[str, Any] = {
+    **CANARY_V8_PRINTCAP10_SMALL_V4,
+    "live_exit_retry_s": 0.5,
+    "live_exit_slippage_escalation": True,
 }

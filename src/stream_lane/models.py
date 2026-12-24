@@ -146,6 +146,14 @@ class LaneConfig:
     # Delay between live entry quote attempts. Paper keeps its own 400 ms
     # retry loop; only the live path reads this.
     live_entry_retry_s: float = 0.4
+    # Retry delay after a definitive live exit execution failure (for example
+    # an on-chain ``live_swap_failed``). 0 keeps ``live_close_retry_s`` for
+    # every exit failure, preserving the older presets' behaviour.
+    live_exit_retry_s: float = 0.0
+    # When true, a definitive live exit failure advances the next exit quote
+    # to the next rung of the configured slippage ladder. Off by default so
+    # older presets keep their fixed exit tolerance.
+    live_exit_slippage_escalation: bool = False
     # When true, the live exit horizon is measured from the signal print
     # timestamp instead of fill confirmation, matching the paper holding
     # window. Off by default so frozen presets keep their original timing.
@@ -267,6 +275,13 @@ class Position:
     entry_fill_ratio: float | None = None
     exit_attempts: int = 0
     exit_last_attempt_ms: int = 0
+    # Escalated exit slippage rung chosen after a definitive live sale
+    # failure; None means the configured base tolerance. Persisted so a
+    # restart after a failed stop-loss keeps the wider tolerance.
+    exit_slippage_bps: int | None = None
+    # Reason of the immediately preceding definitive exit failure. Only used
+    # to pick the faster retry delay while the position stays open.
+    exit_last_failure_reason: str | None = None
     # Once a live exit trigger fires (for example the stop-loss), latch it so
     # a rebound print cannot cancel exit retries after a failed sale.
     exit_trigger_ts: int | None = None

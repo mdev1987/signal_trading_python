@@ -12,6 +12,7 @@ import json
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from paper_bot.execution import (
     ATA_RENT_SOL,
@@ -295,6 +296,59 @@ class LiveOrderTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(order["_slippage_bps"], 100)
 
+    async def test_explicit_exit_slippage_starts_at_requested_ladder_rung(
+        self,
+    ) -> None:
+        client = _FakeHttpClient(
+            [
+                _FakeResponse(
+                    200,
+                    {"transaction": "", "errorCode": 99, "router": "metis"},
+                ),
+                _FakeResponse(200, {"transaction": "signed-tx"}),
+            ]
+        )
+        executor = self.executor(
+            client, slippage_bps=500, max_slippage_bps=1000
+        )
+        order = await executor._order(
+            {"inputMint": "a"}, action="exit", slippage_bps=500
+        )
+        self.assertEqual(order["_slippage_bps"], 1000)
+        self.assertEqual(
+            [call["params"]["slippageBps"] for call in client.calls],
+            ["500", "1000"],
+        )
+
+        client = _FakeHttpClient(
+            [_FakeResponse(200, {"transaction": "signed-tx"})]
+        )
+        executor = self.executor(
+            client, slippage_bps=500, max_slippage_bps=1000
+        )
+        order = await executor._order(
+            {"inputMint": "a"}, action="exit", slippage_bps=1000
+        )
+        self.assertEqual(order["_slippage_bps"], 1000)
+        self.assertEqual(
+            [call["params"]["slippageBps"] for call in client.calls],
+            ["1000"],
+        )
+
+    async def test_explicit_slippage_rejects_a_rung_outside_the_ladder(
+        self,
+    ) -> None:
+        client = _FakeHttpClient([])
+        executor = self.executor(
+            client, slippage_bps=500, max_slippage_bps=1000
+        )
+        with self.assertRaises(LiveExecutionError) as caught:
+            await executor._order(
+                {"inputMint": "a"}, action="exit", slippage_bps=750
+            )
+        self.assertEqual(caught.exception.reason, "live_slippage_invalid")
+        self.assertEqual(client.calls, [])
+
     async def test_non_object_order_json_is_a_stable_error(self) -> None:
         client = _FakeHttpClient(
             [_FakeResponse(200, ["not", "an", "object"])]  # type: ignore[arg-type]
@@ -463,6 +517,26 @@ class LivePrepareExecuteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["amount"], "900000000")
         self.assertEqual(prepared.side, "sell")
         self.assertAlmostEqual(prepared.price_sol, 0.02 / 900.0)
+
+    async def test_prepare_sell_raw_uses_explicit_slippage_rung(self) -> None:
+        client = _FakeHttpClient(
+            [
+                self.order_response(
+                    inputMint="MINT",
+                    outputMint=WSOL_MINT,
+                    inAmount="900000000",
+                    outAmount="20000000",
+                )
+            ]
+        )
+        executor = self.executor(
+            client, slippage_bps=500, max_slippage_bps=1000
+        )
+        prepared = await executor.prepare_sell_raw(
+            "MINT", 900_000_000, slippage_bps=1000
+        )
+        self.assertEqual(client.calls[0]["params"]["slippageBps"], "1000")
+        self.assertEqual(prepared.slippage_bps, 1000)
 
     async def test_execute_prepared_accounts_from_wallet_total_amounts(self) -> None:
         client = _FakeHttpClient(
@@ -1485,6 +1559,180 @@ class CloseAccountTests(unittest.IsolatedAsyncioTestCase):
             await executor.close_token_account(self.MINT)
         self.assertEqual(caught.exception.reason, "live_close_token_program")
         self.assertEqual(len(client.calls), 2)
+
+
+    async def test_close_account_retries_transient_rpc_failure(self) -> None:
+        executor = self.executor(_FakeHttpClient([]))
+        close_attempts: list[str] = []
+        balance_calls: list[str] = []
+
+        async def token_balance_raw(mint: str) -> int:
+            balance_calls.append(mint)
+            return 0
+
+        async def close_token_account(mint: str) -> str:
+            close_attempts.append(mint)
+            if len(close_attempts) == 1:
+                raise LiveExecutionError("live_rpc_error", "blockhash expired")
+            return "SIG-OK"
+
+        async def signature_status(signature: str) -> dict[str, Any]:
+            self.assertEqual(signature, "SIG-OK")
+            return {"state": "confirmed", "slot": 42}
+
+        async def close_economics(signature: str) -> tuple[float, float, float]:
+            self.assertEqual(signature, "SIG-OK")
+            return 0.000005, ATA_RENT_SOL, ATA_RENT_SOL - 0.000005
+
+        executor.token_balance_raw = token_balance_raw  # type: ignore[method-assign]
+        executor.close_token_account = close_token_account  # type: ignore[method-assign]
+        executor.signature_status = signature_status  # type: ignore[method-assign]
+        executor._close_economics = close_economics  # type: ignore[method-assign]
+        slept: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            slept.append(delay)
+
+        with mock.patch(
+            "paper_bot.execution.asyncio.sleep", new=fake_sleep
+        ):
+            result = await executor.close_account_and_confirm(
+                self.MINT, timeout_s=1.0, attempts=3, retry_delay_s=0.25
+            )
+        self.assertEqual(result.state, "closed")
+        self.assertEqual(result.signature, "SIG-OK")
+        self.assertEqual(result.slot, 42)
+        self.assertEqual(result.attempts, 2)
+        self.assertIsNone(result.reason)
+        self.assertAlmostEqual(result.net_sol or 0.0, ATA_RENT_SOL - 0.000005)
+        self.assertEqual(close_attempts, [self.MINT, self.MINT])
+        self.assertEqual(balance_calls, [self.MINT, self.MINT])
+        self.assertEqual(slept, [0.25])
+
+    async def test_close_account_exhausted_rpc_failure_preserves_reason(
+        self,
+    ) -> None:
+        executor = self.executor(_FakeHttpClient([]))
+        close_attempts: list[str] = []
+
+        async def token_balance_raw(mint: str) -> int:
+            return 0
+
+        async def close_token_account(mint: str) -> str:
+            close_attempts.append(mint)
+            raise LiveExecutionError(
+                "live_rpc_error", "sendTransaction unavailable"
+            )
+
+        executor.token_balance_raw = token_balance_raw  # type: ignore[method-assign]
+        executor.close_token_account = close_token_account  # type: ignore[method-assign]
+        slept: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            slept.append(delay)
+
+        with mock.patch(
+            "paper_bot.execution.asyncio.sleep", new=fake_sleep
+        ):
+            result = await executor.close_account_and_confirm(
+                self.MINT, attempts=3, retry_delay_s=0.1
+            )
+        self.assertEqual(result.state, "failed")
+        self.assertEqual(result.reason, "live_rpc_error")
+        self.assertIn("sendTransaction unavailable", result.detail or "")
+        self.assertEqual(result.attempts, 3)
+        self.assertEqual(len(close_attempts), 3)
+        self.assertEqual(slept, [0.1, 0.1])
+
+    async def test_close_account_permanent_failure_is_not_retried(self) -> None:
+        executor = self.executor(_FakeHttpClient([]))
+        close_attempts: list[str] = []
+
+        async def token_balance_raw(mint: str) -> int:
+            return 0
+
+        async def close_token_account(mint: str) -> str:
+            close_attempts.append(mint)
+            raise LiveExecutionError(
+                "live_close_token_program", "mint owner is not a token program"
+            )
+
+        executor.token_balance_raw = token_balance_raw  # type: ignore[method-assign]
+        executor.close_token_account = close_token_account  # type: ignore[method-assign]
+        slept: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            slept.append(delay)
+
+        with mock.patch(
+            "paper_bot.execution.asyncio.sleep", new=fake_sleep
+        ):
+            result = await executor.close_account_and_confirm(
+                self.MINT, attempts=3, retry_delay_s=0.1
+            )
+        self.assertEqual(result.state, "failed")
+        self.assertEqual(result.reason, "live_close_token_program")
+        self.assertIn("token program", result.detail or "")
+        self.assertEqual(result.attempts, 1)
+        self.assertEqual(close_attempts, [self.MINT])
+        self.assertEqual(slept, [])
+
+    async def test_close_account_non_empty_is_terminal_not_empty(self) -> None:
+        executor = self.executor(_FakeHttpClient([]))
+
+        async def token_balance_raw(mint: str) -> int:
+            return 5
+
+        async def close_token_account(mint: str) -> str:
+            raise AssertionError("must not close a non-empty token account")
+
+        executor.token_balance_raw = token_balance_raw  # type: ignore[method-assign]
+        executor.close_token_account = close_token_account  # type: ignore[method-assign]
+        result = await executor.close_account_and_confirm(
+            self.MINT, attempts=3, retry_delay_s=0.0
+        )
+        self.assertEqual(result.state, "not_empty")
+        self.assertEqual(result.reason, "not_empty")
+        self.assertIn("5 raw units", result.detail or "")
+        self.assertEqual(result.attempts, 1)
+
+    async def test_close_account_unconfirmed_preserves_state_and_detail(
+        self,
+    ) -> None:
+        executor = self.executor(_FakeHttpClient([]))
+
+        async def token_balance_raw(mint: str) -> int:
+            return 0
+
+        async def close_token_account(mint: str) -> str:
+            return "SIG-PENDING"
+
+        async def signature_status(signature: str) -> dict[str, Any]:
+            return {"state": "not_found"}
+
+        executor.token_balance_raw = token_balance_raw  # type: ignore[method-assign]
+        executor.close_token_account = close_token_account  # type: ignore[method-assign]
+        executor.signature_status = signature_status  # type: ignore[method-assign]
+        slept: list[float] = []
+
+        async def fake_sleep(delay: float) -> None:
+            slept.append(delay)
+
+        with mock.patch(
+            "paper_bot.execution.asyncio.sleep", new=fake_sleep
+        ), mock.patch(
+            "paper_bot.execution.time.monotonic",
+            side_effect=[0.0, 2.0],
+        ):
+            result = await executor.close_account_and_confirm(
+                self.MINT, timeout_s=1.0, attempts=3, retry_delay_s=0.0
+            )
+        self.assertEqual(result.state, "unconfirmed")
+        self.assertEqual(result.signature, "SIG-PENDING")
+        self.assertEqual(result.reason, "live_close_unconfirmed")
+        self.assertEqual(result.detail, "not_found")
+        self.assertEqual(result.attempts, 1)
+        self.assertEqual(slept, [])
 
 
 def _owner_from_key(private_key: str) -> "object":

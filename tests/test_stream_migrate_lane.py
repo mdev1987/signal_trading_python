@@ -29,6 +29,7 @@ from stream_migrate_lane import (  # noqa: E402
     CANARY_V8_PRINTCAP10,
     CANARY_V8_PRINTCAP10_SMALL,
     CANARY_V8_PRINTCAP10_SMALL_V4,
+    CANARY_V8_PRINTCAP10_SMALL_V5,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
     STRATEGY_KEYS,
@@ -1552,6 +1553,7 @@ class _FakeLiveExecutor:
         self.deltas_by_signature = deltas_by_signature
         self.prepare_buy_calls: list[tuple[str, float]] = []
         self.prepare_sell_calls: list[tuple[str, int]] = []
+        self.prepare_sell_slippage_calls: list[int | None] = []
         self.executed: list[str] = []
         self.balance_calls = 0
         self.reconciled: list[str | None] = []
@@ -1567,8 +1569,9 @@ class _FakeLiveExecutor:
         assert self.entry is not None
         return self.entry
 
-    async def prepare_sell_raw(self, mint: str, raw_amount: int, **_kwargs):
+    async def prepare_sell_raw(self, mint: str, raw_amount: int, **kwargs):
         self.prepare_sell_calls.append((mint, raw_amount))
+        self.prepare_sell_slippage_calls.append(kwargs.get("slippage_bps"))
         if isinstance(self.exit_order, LiveExecutionError):
             raise self.exit_order
         assert self.exit_order is not None
@@ -2684,6 +2687,170 @@ class LiveRiskControlsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             asyncio.run(scenario(tmp))
+
+    def test_scheduler_fast_retries_only_after_definitive_failure(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                live_close_retry_s=5.0,
+                live_exit_retry_s=0.5,
+            )
+            calls: list[str] = []
+
+            async def fake_close(position, reason: str = "horizon") -> None:
+                calls.append(reason)
+
+            lane._close_live = fake_close  # type: ignore[method-assign]
+            position = self._position(exit_last_attempt_ms=99_400)
+            lane.positions[position.mint] = position
+            with mock.patch("stream_lane.live.time.time", return_value=100.0):
+                lane._schedule_live_close(position)
+                self.assertEqual(lane._live_close_tasks, set())
+                await asyncio.sleep(0.01)
+                self.assertEqual(calls, [])
+
+                position.exit_last_failure_reason = "live_swap_failed"
+                lane._schedule_live_close(position)
+                await asyncio.sleep(0.01)
+                self.assertEqual(calls, ["horizon"])
+
+                # A non-definitive failure keeps the normal 5 s retry interval.
+                position.exit_last_failure_reason = None
+                position.exit_attempts = 0
+                position.exit_last_attempt_ms = 99_400
+                lane._schedule_live_close(position)
+                self.assertEqual(lane._live_close_tasks, set())
+
+                # Without an explicit fast retry, even a failure keeps 5 s.
+                position.exit_last_failure_reason = "live_swap_failed"
+                lane.config.live_exit_retry_s = 0.0
+                lane._schedule_live_close(position)
+                self.assertEqual(lane._live_close_tasks, set())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_definitive_exit_failure_fast_retries_and_escalates_slippage(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                live_slippage_bps=500,
+                live_max_slippage_bps=1000,
+                live_close_retry_s=5.0,
+                live_exit_retry_s=0.5,
+                live_exit_slippage_escalation=True,
+            )
+            position = self._position(
+                exit_trigger_ts=10_001_000,
+                exit_trigger_reason="stop_loss",
+            )
+            lane.positions[position.mint] = position
+            first = _FakeLiveExecutor(
+                exit_order=self._exit_order(),
+                execute_error=LiveExecutionError(
+                    "live_swap_failed",
+                    "status=Failed code=6001 error=Slippage tolerance exceeded",
+                ),
+            )
+            lane.live = first  # type: ignore[assignment]
+            await lane._close_live(position)
+            self.assertIn(position.mint, lane.positions)
+            self.assertEqual(position.exit_slippage_bps, 1000)
+            self.assertEqual(
+                position.exit_last_failure_reason, "live_swap_failed"
+            )
+            self.assertEqual(first.prepare_sell_slippage_calls, [None])
+            self.assertEqual(first.executed, ["exit"])
+            self.assertEqual(first.reconciled, [])
+            self.assertIsNone(lane.live_blocked_reason)
+            failed_row = _intents(tmp)[-1]
+            self.assertEqual(failed_row["event"], "failed")
+            self.assertEqual(failed_row["reason"], "live_swap_failed")
+            self.assertIn(
+                "Slippage tolerance exceeded", failed_row["detail"]
+            )
+            state = json.loads(
+                (Path(tmp) / "state.json").read_text(encoding="utf-8")
+            )
+            persisted = next(
+                row for row in state["positions"] if row["mint"] == "MINT"
+            )
+            self.assertEqual(persisted["exit_slippage_bps"], 1000)
+            self.assertEqual(
+                persisted["exit_last_failure_reason"], "live_swap_failed"
+            )
+
+            second = _FakeLiveExecutor(exit_order=self._exit_order())
+            lane.live = second  # type: ignore[assignment]
+            await lane._close_live(position)
+            self.assertEqual(second.prepare_sell_slippage_calls, [1000])
+            self.assertEqual(second.executed, ["exit"])
+            self.assertNotIn(position.mint, lane.positions)
+            self.assertEqual(len(lane.trades), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_ambiguous_exit_failure_does_not_escalate_or_schedule_retry(
+        self,
+    ) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                live_slippage_bps=500,
+                live_max_slippage_bps=1000,
+                live_close_retry_s=5.0,
+                live_exit_retry_s=0.5,
+                live_exit_slippage_escalation=True,
+            )
+            position = self._position(exit_trigger_ts=10_001_000)
+            lane.positions[position.mint] = position
+            fake = _FakeLiveExecutor(
+                exit_order=self._exit_order(),
+                execute_error=LiveExecutionError(
+                    "live_execute_timeout", "no response"
+                ),
+                reconcile_state="unknown",
+            )
+            lane.live = fake  # type: ignore[assignment]
+            await lane._close_live(position)
+            self.assertIsNone(position.exit_slippage_bps)
+            self.assertIsNone(position.exit_last_failure_reason)
+            self.assertEqual(fake.prepare_sell_slippage_calls, [None])
+            self.assertEqual(fake.executed, ["exit"])
+            self.assertEqual(fake.reconciled, ["sig-exit"])
+            self.assertEqual(
+                lane.live_blocked_reason, "unresolved_live_execute_timeout"
+            )
+            self.assertEqual(_intents(tmp)[-1]["event"], "unknown")
+            self.assertIn(position.mint, lane.positions)
+            with mock.patch(
+                "stream_lane.live.time.time", return_value=1_000.0
+            ):
+                lane._schedule_live_close(position)
+                self.assertEqual(lane._live_close_tasks, set())
+            await asyncio.sleep(0.01)
+            self.assertEqual(fake.executed, ["exit"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_exit_slippage_escalation_is_capped_at_the_ladder_max(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(
+                tmp,
+                live_slippage_bps=500,
+                live_max_slippage_bps=1000,
+                live_exit_slippage_escalation=True,
+            )
+            position = self._position()
+            self.assertEqual(lane._next_live_exit_slippage(position), 1000)
+            position.exit_slippage_bps = 1000
+            self.assertEqual(lane._next_live_exit_slippage(position), 1000)
+            lane.config.live_exit_slippage_escalation = False
+            self.assertIsNone(lane._next_live_exit_slippage(position))
 
     def test_live_exit_horizon_can_anchor_to_signal_time(self) -> None:
         async def scenario(tmp: str) -> None:
@@ -5091,12 +5258,16 @@ class CanaryPresetTests(unittest.TestCase):
                 "LANE_LIVE_MAX_ENTRY_PREMIUM_PCT": "0.5",
                 "LANE_LIVE_ENTRY_RETRY_S": "0.15",
                 "LANE_LIVE_EXIT_FROM_SIGNAL": "1",
+                "LANE_LIVE_EXIT_RETRY_S": "0.5",
+                "LANE_LIVE_EXIT_SLIPPAGE_ESCALATION": "1",
             }
         ).parse_args([])
         self.assertAlmostEqual(args.live_stop_loss_pct, 0.4)
         self.assertAlmostEqual(args.live_max_entry_premium_pct, 0.5)
         self.assertAlmostEqual(args.live_entry_retry_s, 0.15)
         self.assertTrue(args.live_exit_from_signal)
+        self.assertAlmostEqual(args.live_exit_retry_s, 0.5)
+        self.assertTrue(args.live_exit_slippage_escalation)
 
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / ".env"
@@ -5119,6 +5290,7 @@ class CanaryPresetTests(unittest.TestCase):
                 ["--live-max-entry-premium-pct", "-0.01"],
                 ["--live-entry-retry-s", "0"],
                 ["--live-entry-retry-s", "-0.1"],
+                ["--live-exit-retry-s", "-0.1"],
             ):
                 with self.subTest(extra=extra):
                     with self.assertRaises(SystemExit) as raised:
@@ -5427,6 +5599,78 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertTrue(config["live_exit_from_signal"])
         self.assertEqual(config["entry_impact_source"], "price")
 
+    def test_printcap10_small_v5_preset_matches_preregistration(self) -> None:
+        overrides = {
+            "live_exit_retry_s": 0.5,
+            "live_exit_slippage_escalation": True,
+        }
+        for key, value in CANARY_V8_PRINTCAP10_SMALL_V4.items():
+            if key in overrides:
+                continue
+            self.assertEqual(
+                CANARY_V8_PRINTCAP10_SMALL_V5[key],
+                value,
+                f"unexpected drift in {key}",
+            )
+        for key, value in overrides.items():
+            self.assertEqual(CANARY_V8_PRINTCAP10_SMALL_V5[key], value)
+        self.assertEqual(
+            set(CANARY_V8_PRINTCAP10_SMALL_V5),
+            set(CANARY_V8_PRINTCAP10_SMALL_V4),
+        )
+
+    def test_printcap10_small_v5_preset_overrides_cli_and_weakening_flags(
+        self,
+    ) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small-v5",
+                "--run-dir",
+                "/tmp/canary-printcap10-small-v5",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+                "--live-exit-retry-s",
+                "5",
+                "--no-live-exit-slippage-escalation",
+            ]
+        )
+        apply_preset(args)
+        for key, value in CANARY_V8_PRINTCAP10_SMALL_V5.items():
+            self.assertEqual(getattr(args, key), value)
+        self.assertEqual(
+            args.run_dir, Path("/tmp/canary-printcap10-small-v5")
+        )
+        self.assertFalse(args.execute)
+
+    def test_printcap10_small_v5_preset_freezes_the_v5_fingerprint(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small-v5",
+                "--run-dir",
+                "/tmp/canary-printcap10-small-v5",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        apply_preset(args)
+        lane = StreamMigrateLane(lane_config_from_args(args), {})
+        config = lane.strategy_config()
+        self.assertEqual(config["live_max_entry_premium_pct"], 0.15)
+        self.assertEqual(config["live_entry_retry_s"], 0.15)
+        self.assertTrue(config["live_exit_from_signal"])
+        self.assertEqual(config["live_exit_retry_s"], 0.5)
+        self.assertTrue(config["live_exit_slippage_escalation"])
+        self.assertEqual(config["live_slippage_bps"], 500)
+        self.assertEqual(config["live_max_slippage_bps"], 1000)
+        self.assertTrue(config["live_reclaim_ata_rent"])
+        self.assertEqual(config["live_stop_loss_pct"], 0.40)
+
     def test_canary_preset_freezes_the_whole_fingerprint(self) -> None:
         """Adding a fingerprint field without pinning it here must fail."""
         args = self._args()
@@ -5478,6 +5722,8 @@ class CanaryPresetTests(unittest.TestCase):
                 "live_max_entry_premium_pct": 0.0,
                 "live_entry_retry_s": 0.4,
                 "live_exit_from_signal": False,
+                "live_exit_retry_s": 0.0,
+                "live_exit_slippage_escalation": False,
                 "live_base_url": DEFAULT_BASE_URL,
                 "live_allowlist": [],
                 "live_exclude_routers": ["dflow", "okx", "jupiterz"],
@@ -5555,6 +5801,157 @@ class AtaReclaimTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["event"], "ata_close_skipped")
             self.assertEqual(row["state"], "not_empty")
             self.assertFalse(row["refund_known"])
+
+    async def test_failed_close_journals_reason_detail_and_retries_on_restart(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [{"mint": self.MINT}]
+            result = CloseResult(
+                mint=self.MINT,
+                state="failed",
+                signature="SIG",
+                reason="live_rpc_error",
+                detail="sendTransaction failed: blockhash expired",
+                attempts=3,
+            )
+            await self._run(lane, result)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_failed")
+            self.assertEqual(row["state"], "failed")
+            self.assertEqual(row["reason"], "live_rpc_error")
+            self.assertIn("blockhash expired", row["detail"])
+            self.assertEqual(row["attempts"], 3)
+            self.assertEqual(lane._pending_reclaim_mints(), [self.MINT])
+
+            closed = CloseResult(
+                mint=self.MINT,
+                state="closed",
+                signature="SIG-OK",
+                slot=7,
+                fee_sol=NETWORK_FEE_SOL,
+                refund_sol=ATA_RENT_SOL,
+                net_sol=ATA_RENT_SOL - NETWORK_FEE_SOL,
+                attempts=1,
+            )
+            await self._run(lane, closed)
+            self.assertEqual(_intents(tmp)[-1]["event"], "ata_closed")
+            self.assertEqual(lane._pending_reclaim_mints(), [])
+
+    async def test_unconfirmed_close_is_failed_and_retried_on_restart(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [{"mint": self.MINT}]
+            result = CloseResult(
+                mint=self.MINT,
+                state="unconfirmed",
+                signature="SIG",
+                detail="not_found",
+                reason="live_close_unconfirmed",
+                attempts=1,
+            )
+            await self._run(lane, result)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_failed")
+            self.assertEqual(row["state"], "unconfirmed")
+            self.assertEqual(row["reason"], "live_close_unconfirmed")
+            self.assertEqual(row["detail"], "not_found")
+            self.assertEqual(lane._pending_reclaim_mints(), [self.MINT])
+
+    async def test_already_closed_and_not_empty_are_terminal_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [{"mint": self.MINT}]
+            closed = CloseResult(
+                mint=self.MINT,
+                state="already_closed",
+                detail="could not find account",
+                reason="live_rpc_error",
+                attempts=2,
+            )
+            await self._run(lane, closed)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_skipped")
+            self.assertEqual(row["state"], "already_closed")
+            self.assertEqual(row["reason"], "live_rpc_error")
+            self.assertEqual(row["detail"], "could not find account")
+            self.assertEqual(lane._pending_reclaim_mints(), [])
+
+            not_empty = CloseResult(
+                mint=self.MINT,
+                state="not_empty",
+                detail="5 raw units",
+                reason="not_empty",
+                attempts=1,
+            )
+            await self._run(lane, not_empty)
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_skipped")
+            self.assertEqual(row["state"], "not_empty")
+            self.assertEqual(row["reason"], "not_empty")
+            self.assertEqual(row["detail"], "5 raw units")
+            self.assertEqual(lane._pending_reclaim_mints(), [])
+
+    async def test_reclaim_exception_journals_detail_and_retries_on_restart(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [{"mint": self.MINT}]
+
+            async def broken_close(mint: str, *, timeout_s: float = 30.0):
+                raise LiveExecutionError(
+                    "live_rpc_network", "connection reset"
+                )
+
+            lane.live.close_account_and_confirm = broken_close  # type: ignore[method-assign]
+            lane._schedule_live_reclaim(self.MINT, 1.0)
+            await asyncio.gather(*list(lane._reclaim_handles))
+            row = _intents(tmp)[-1]
+            self.assertEqual(row["event"], "ata_close_failed")
+            self.assertEqual(row["state"], "failed")
+            self.assertEqual(row["reason"], "live_rpc_network")
+            self.assertIn("connection reset", row["detail"])
+            self.assertEqual(lane._pending_reclaim_mints(), [self.MINT])
+
+    async def test_legacy_failed_skip_rows_retry_but_terminal_latest_wins(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_reclaim_ata_rent=True)
+            lane.trades = [{"mint": "A"}, {"mint": "B"}]
+            rows = [
+                # Legacy normal path journaled a failed reclaim as a skip.
+                {
+                    "event": "ata_close_skipped",
+                    "mint": "A",
+                    "state": "failed",
+                    "detail": "live_rpc_error",
+                },
+                {
+                    "event": "ata_close_skipped",
+                    "mint": "B",
+                    "state": "unconfirmed",
+                    "detail": "not_found",
+                },
+            ]
+            for row in rows:
+                lane._append_intent(row)
+            self.assertEqual(lane._pending_reclaim_mints(), ["A", "B"])
+
+            # A later confirmed close for A completes it despite the old row.
+            lane._append_intent(
+                {
+                    "event": "ata_closed",
+                    "mint": "A",
+                    "state": "closed",
+                    "signature": "SIG",
+                }
+            )
+            self.assertEqual(lane._pending_reclaim_mints(), ["B"])
 
     def test_pending_reclaim_skips_done_and_open_mints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

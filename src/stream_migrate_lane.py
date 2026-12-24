@@ -71,6 +71,7 @@ from stream_lane.constants import (
     CANARY_V8_PRINTCAP10,
     CANARY_V8_PRINTCAP10_SMALL,
     CANARY_V8_PRINTCAP10_SMALL_V4,
+    CANARY_V8_PRINTCAP10_SMALL_V5,
     DEFAULT_POOLS,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
@@ -163,6 +164,7 @@ def build_parser(
             "canary-v8-printcap10",
             "canary-v8-printcap10-small",
             "canary-v8-printcap10-small-v4",
+            "canary-v8-printcap10-small-v5",
         ),
         default=None,
         help=(
@@ -170,9 +172,12 @@ def build_parser(
             "frozen live canary, canary-v8-printcap10 is the 0.1 SOL canary "
             "with the 10 SOL print cap, ATA reclaim and live-only risk "
             "controls, canary-v8-printcap10-small is the v3 0.04 SOL smoke "
-            "preset, and canary-v8-printcap10-small-v4 is the new 0.04 SOL "
+            "preset, canary-v8-printcap10-small-v4 is the stopped 0.04 SOL "
             "preset with a +15%% entry-premium cap, 150 ms quote retry and a "
-            "signal-anchored live exit horizon; all require --execute"
+            "signal-anchored live exit horizon, and "
+            "canary-v8-printcap10-small-v5 adds fast exit retry and slippage "
+            "escalation after a definitive sale failure; all require "
+            "--execute"
         ),
     )
     parser.add_argument(
@@ -429,6 +434,24 @@ def build_parser(
         ),
     )
     parser.add_argument(
+        "--live-exit-retry-s",
+        type=float,
+        default=0.0,
+        help=(
+            "live-only: retry delay after a definitive exit execution failure "
+            "in seconds (0 keeps --live-close-retry-s)"
+        ),
+    )
+    parser.add_argument(
+        "--live-exit-slippage-escalation",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "live-only: after a definitive exit failure, re-quote the retry "
+            "at the next rung of the live slippage ladder"
+        ),
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -451,6 +474,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     "canary-v8-printcap10": CANARY_V8_PRINTCAP10,
     "canary-v8-printcap10-small": CANARY_V8_PRINTCAP10_SMALL,
     "canary-v8-printcap10-small-v4": CANARY_V8_PRINTCAP10_SMALL_V4,
+    "canary-v8-printcap10-small-v5": CANARY_V8_PRINTCAP10_SMALL_V5,
 }
 
 
@@ -547,6 +571,8 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         live_max_entry_premium_pct=args.live_max_entry_premium_pct,
         live_entry_retry_s=args.live_entry_retry_s,
         live_exit_from_signal=args.live_exit_from_signal,
+        live_exit_retry_s=args.live_exit_retry_s,
+        live_exit_slippage_escalation=args.live_exit_slippage_escalation,
     )
     return config
 
@@ -650,6 +676,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--live-max-entry-premium-pct must be >= 0")
         if args.live_entry_retry_s <= 0:
             raise SystemExit("--live-entry-retry-s must be positive")
+        if args.live_exit_retry_s < 0:
+            raise SystemExit("--live-exit-retry-s must be >= 0")
         # Resolve the same way the executor will: CLI flags win, otherwise
         # LIVE_PRIORITY_FEE_LAMPORTS / LIVE_JITO_TIP_LAMPORTS from .env apply.
         # Validating raw argparse values would let an environment fee exceed

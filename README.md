@@ -12,7 +12,7 @@ Source of truth: the deployed paper lane on the VPS (`stream-migrate`), which tr
   - abandons a first buy at or above `LANE_MAX_FIRST_PRINT_SOL` (10 SOL),
   - requires a Jupiter entry quote (paper) or prepares, guards, signs and broadcasts one (live).
 - **Quote guards:** impact ceiling 25% (paper; fallback to direct pump-amm model enabled), symmetric price-gap guard 3×, slippage ladder 50..1000 bps, up to eight outer entry attempts, `quote_not_ready` retry threshold 8. Live mode adds an optional asymmetric entry-premium ceiling (`--live-max-entry-premium-pct`, `0` off): a buy quote priced above the signal print by more than the configured premium is rejected with `entry_quote_premium_cap` before the price-gap check. Paper/replay ignore it.
-- **Exit:** at `LANE_HORIZON_S` (30 s), paper marks at the last print at/before the deadline (stale print = −100% write-off); live prepares and executes a real sell of the exact token amount, retrying separately while the position remains open. Live mode also supports an optional stop-loss (`--live-stop-loss-pct`, `0` off): a fresh feed mark at or below `entry_px × (1 − pct)` latches an early exit (persisted as `exit_trigger_ts`/`exit_trigger_reason`) and keeps retrying until sold, so a rebound cannot cancel it. Stale marks never trigger it, and paper/replay ignore it.
+- **Exit:** at `LANE_HORIZON_S` (30 s), paper marks at the last print at/before the deadline (stale print = −100% write-off); live prepares and executes a real sell of the exact token amount, retrying separately while the position remains open. Live mode also supports an optional stop-loss (`--live-stop-loss-pct`, `0` off): a fresh feed mark at or below `entry_px × (1 − pct)` latches an early exit (persisted as `exit_trigger_ts`/`exit_trigger_reason`) and keeps retrying until sold, so a rebound cannot cancel it. Stale marks never trigger it, and paper/replay ignore it. Optional live-only exit robustness (`--live-exit-retry-s`, `--live-exit-slippage-escalation`, off by default for older presets) fast-retries a definitive exit failure and re-quotes at the next frozen slippage-ladder rung.
 - **Costs:** paper model uses 1.25% per side; live PnL uses actual on-chain fill amounts, fees, Jito tip and token-account rent.
 - **Filter snapshots:** RugCheck, Helius `getAsset`, and optionally CabalSpy are recorded to `filters.jsonl` for qualifying migrations, before liquidity/pause gates. They never gate entries.
 
@@ -61,7 +61,8 @@ oxfile.toml                 # paper app definition for oxmgr
 oxfile.canary.toml          # frozen canary-v8 definition (not approved/started)
 oxfile.canary.printcap10.toml # pre-registered canary-v8-printcap10 (0.1 SOL) definition (not approved/started)
 oxfile.canary.printcap10.small.toml # pre-registered v3 canary-v8-printcap10-small (0.04 SOL) definition, completed sample on record
-oxfile.canary.printcap10.small.v4.toml # new pre-registered v4 small canary (0.04 SOL) definition, not approved/started
+oxfile.canary.printcap10.small.v4.toml # completed v4 small canary (0.04 SOL) definition, frozen on record
+oxfile.canary.printcap10.small.v5.toml # new pre-registered v5 small canary (0.04 SOL) definition, not approved/started
 ```
 
 ## Event pipeline and feed safety
@@ -261,7 +262,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `LANE_NOTIFY=1`).
 
 ## Canary gate readiness
 
-The standalone project includes four pre-registered live-canary presets with
+The standalone project includes five pre-registered live-canary presets with
 separate oxmgr definitions:
 
 - `oxfile.canary.toml` / `--preset canary-v8`: the original frozen canary
@@ -293,21 +294,36 @@ separate oxmgr definitions:
   (`5W/6L`, `-0.005873 SOL`) and was stopped after operator review; its run
   directory and preset stay frozen on record.
 - `oxfile.canary.printcap10.small.v4.toml` /
-  `--preset canary-v8-printcap10-small-v4`: the new 0.04 SOL small preset
+  `--preset canary-v8-printcap10-small-v4`: the 0.04 SOL small preset
   (`stream-migrate-canary-printcap10-small-v4`, run directory
   `output/live/stream_migrate_v8_printcap10_canary02_small_v4`), documented at
   `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md`. It inherits
   v3 small but tightens the live entry-premium cap from `+50%` to `+15%`,
   reduces the live quote-retry sleep from `400 ms` to `150 ms`, and anchors
   the live exit horizon to the signal print timestamp instead of fill
-  confirmation. The completed v3 run is never reused or pooled.
+  confirmation. It completed 2 closed live trades (`0W/2L`,
+  `-0.036895209 SOL`) and was stopped by the operator for review; its run
+  directory and preset stay frozen on record.
+- `oxfile.canary.printcap10.small.v5.toml` /
+  `--preset canary-v8-printcap10-small-v5`: the new 0.04 SOL small preset
+  (`stream-migrate-canary-printcap10-small-v5`, run directory
+  `output/live/stream_migrate_v8_printcap10_canary02_small_v5`), documented at
+  `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V5.md`. It inherits
+  every v4 small value and adds the two live exit changes from the v4 trade
+  review: a definitive exit failure retries after `500 ms` instead of the
+  full `5 s` close interval, and the retry re-quotes at the next ladder rung
+  (`500 -> 1000 bps`) persisted on the position. ATA maintenance also gains
+  bounded transient-RPC close retries and failed/unconfirmed reclaim rows are
+  retried on startup.
 
-All four are pre-registered definitions and are never armed or started by the
-paper deployment. The v3 small sample is completed and stopped; the remaining
-presets have no fills. Complete validation and the activation checklist below
-before considering any live canary. The paper lane must stay stopped while a
-canary runs on this host: both would share the PumpAPI websocket and double
-the Jupiter quote load.
+All five are pre-registered definitions and are never armed or started by the
+paper deployment. The original `canary-v8` (4 closed trades), v3 small (11)
+and v4 small (2) samples are completed and stopped; the 0.1 SOL `canary02` and
+v1/v2 small presets have no fills; v5 is pre-registered but not launched.
+Complete validation and the activation checklist below before considering any
+live canary. The paper lane must stay stopped while a canary runs on this
+host: both would share the PumpAPI websocket and double the Jupiter quote
+load.
 
 The frozen `canary-v8` preset pins:
 
@@ -370,6 +386,29 @@ except:
 | live exit horizon anchor | signal print timestamp (`live_exit_from_signal=True`) |
 | files | new fingerprint/run directory; never pooled with any earlier canary or paper |
 
+The completed v4 small canary (`..._canary02_small_v4`, 2 closed live trades,
+`0W/2L`, `-0.036895209 SOL`, stopped by the operator after review) stays
+frozen on record and is not reused. The new `canary-v8-printcap10-small-v5`
+preset inherits every v4 small value except:
+
+| item | value |
+|---|---|
+| app / run directory | `stream-migrate-canary-printcap10-small-v5` / `output/live/stream_migrate_v8_printcap10_canary02_small_v5` |
+| live exit retry delay | `0.5 s` after a definitive exit execution failure (`live_exit_retry_s=0.5`), inherited `5 s` interval otherwise |
+| live exit slippage escalation | on: after a definitive exit failure the retry starts at the next ladder rung, persisted on the position (`live_exit_slippage_escalation=True`, `500 -> 1000 bps`) |
+| files | new fingerprint/run directory; never pooled with any earlier canary or paper |
+
+The v5 changes are live-robustness fixes from the v4 trade review, not a
+retune of entry rules: v4's `+15%` entry-premium cap and Metis /
+`Pump.fun Amm` route validation worked, but trade 2 collapsed quickly, its
+first stop-loss exit failed with `Slippage tolerance exceeded` (`code=6001`)
+and the retry waited the full `5 s`, and its ATA reclaim failed with
+`live_rpc_error` leaving rent locked. The executor now retries transient ATA
+close RPC failures with a fresh blockhash/transaction (bounded, preserving
+the stable reason and detail), failed/unconfirmed reclaim rows are retried on
+startup, and definitive exit failures fast-retry with ladder escalation.
+Ambiguous exit broadcasts still block instead of risking a second sell.
+
 The v4 changes are live-rule changes from the v3 loss review, not a retune of
 an active sample: the v3 run had high entry premium correlated with losses
 and live exits landing later than paper because the horizon started at fill
@@ -383,9 +422,10 @@ executed `slippage_bps`, `router` and validated `route_plan`.
 
 ### Canary secret launcher
 
-All four oxmgr definitions (`oxfile.canary.toml`,
-`oxfile.canary.printcap10.toml`, `oxfile.canary.printcap10.small.toml` and
-`oxfile.canary.printcap10.small.v4.toml`) launch the lane through
+All five oxmgr definitions (`oxfile.canary.toml`,
+`oxfile.canary.printcap10.toml`, `oxfile.canary.printcap10.small.toml`,
+`oxfile.canary.printcap10.small.v4.toml` and
+`oxfile.canary.printcap10.small.v5.toml`) launch the lane through
 `deploy/run_canary_secret.sh`.
 The wrapper reads `SOLANA_KEY_PASSWORD` from
 `~/.config/signals_trading/canary.keypass` (override with
@@ -404,15 +444,16 @@ Never put the password in `.env`, `oxfile.canary*.toml`, Git, or a command-line
 argument.
 
 Activation checklist (all required before real funds are used, for any preset;
-new live rules require the new `canary-v8-printcap10-small-v4` smoke preset or
+new live rules require the new `canary-v8-printcap10-small-v5` smoke preset or
 the 0.1 SOL `canary-v8-printcap10` preset and their own run directories):
 
 - [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total);
       use the matching preset's fresh run directory, never reuse
       `stream_migrate_v8_printcap10_canary01` or another preset's directory.
 - [ ] New small canary runs use
-      `stream_migrate_v8_printcap10_canary02_small_v4`; the completed v3
-      directory (`..._canary02_small_v3`) and the v1/v2 directories
+      `stream_migrate_v8_printcap10_canary02_small_v5`; the completed v4
+      directory (`..._canary02_small_v4`), completed v3 directory
+      (`..._canary02_small_v3`) and the v1/v2 directories
       (`..._canary02_small`, `..._canary02_small_v2`) are frozen/superseded on
       record and are not reused.
 - [ ] `SOLANA_RPC_URL` and wallet key configured; prefer the encrypted
@@ -423,8 +464,9 @@ the 0.1 SOL `canary-v8-printcap10` preset and their own run directories):
       `LIVE_TRADING_ENABLED=0`) and starts with `--mode live --execute` and
       the matching preset (`--preset canary-v8`,
       `--preset canary-v8-printcap10`,
-      `--preset canary-v8-printcap10-small` or
-      `--preset canary-v8-printcap10-small-v4`).
+      `--preset canary-v8-printcap10-small`,
+      `--preset canary-v8-printcap10-small-v4` or
+      `--preset canary-v8-printcap10-small-v5`).
 - [ ] The paper lane is stopped on this host while the canary runs, so the two
       lanes do not share the PumpAPI websocket or double Jupiter quote load.
 - [ ] Operator records the paper comparator before launch:
@@ -437,7 +479,8 @@ the 0.1 SOL `canary-v8-printcap10` preset and their own run directories):
       `docs/V8_LIVE_CANARY_PREREGISTRATION.md` (and
       `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md` /
       `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md` /
-      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md` for the
+      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md` /
+      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V5.md` for the
       presets) apply (≥95% confirmations, zero unknown broadcasts, latency p90
       ≤500 ms, 15/30-trade PnL/haircut gates, daily loss cap stops new
       entries).
@@ -464,7 +507,12 @@ oxmgr validate oxfile.canary.toml
 oxmgr apply oxfile.canary.toml
 oxmgr status stream-migrate-canary
 
-# v4 0.04 SOL smoke canary (new app and run directory):
+# v5 0.04 SOL smoke canary (new app and run directory, not launched):
+oxmgr validate oxfile.canary.printcap10.small.v5.toml
+oxmgr apply oxfile.canary.printcap10.small.v5.toml
+oxmgr status stream-migrate-canary-printcap10-small-v5
+
+# Completed v4 0.04 SOL smoke canary (kept on record, do not restart):
 oxmgr validate oxfile.canary.printcap10.small.v4.toml
 oxmgr apply oxfile.canary.printcap10.small.v4.toml
 oxmgr status stream-migrate-canary-printcap10-small-v4

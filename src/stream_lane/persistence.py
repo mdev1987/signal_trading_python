@@ -907,6 +907,10 @@ class PersistenceMixin:
                     ),
                     "live_entry_retry_s": self.config.live_entry_retry_s,
                     "live_exit_from_signal": self.config.live_exit_from_signal,
+                    "live_exit_retry_s": self.config.live_exit_retry_s,
+                    "live_exit_slippage_escalation": (
+                        self.config.live_exit_slippage_escalation
+                    ),
                 },
                 "stats": self.stats(),
                 "updated_at": int(time.time() * 1000),
