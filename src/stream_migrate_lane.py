@@ -70,6 +70,7 @@ from stream_lane.constants import (
     CANARY_V8,
     CANARY_V8_PRINTCAP10,
     CANARY_V8_PRINTCAP10_SMALL,
+    CANARY_V8_PRINTCAP10_SMALL_V4,
     DEFAULT_POOLS,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
@@ -161,15 +162,17 @@ def build_parser(
             "canary-v8",
             "canary-v8-printcap10",
             "canary-v8-printcap10-small",
+            "canary-v8-printcap10-small-v4",
         ),
         default=None,
         help=(
             "apply a frozen launch configuration; canary-v8 is the original "
-            "frozen live canary, canary-v8-printcap10 is the new "
-            "pre-registered canary with the 10 SOL print cap, ATA reclaim and "
-            "live-only risk controls, and canary-v8-printcap10-small is the "
-            "same rule set at 0.04 SOL with a wider entry-slippage ladder; "
-            "all require --execute"
+            "frozen live canary, canary-v8-printcap10 is the 0.1 SOL canary "
+            "with the 10 SOL print cap, ATA reclaim and live-only risk "
+            "controls, canary-v8-printcap10-small is the v3 0.04 SOL smoke "
+            "preset, and canary-v8-printcap10-small-v4 is the new 0.04 SOL "
+            "preset with a +15%% entry-premium cap, 150 ms quote retry and a "
+            "signal-anchored live exit horizon; all require --execute"
         ),
     )
     parser.add_argument(
@@ -408,6 +411,24 @@ def build_parser(
         ),
     )
     parser.add_argument(
+        "--live-entry-retry-s",
+        type=float,
+        default=0.4,
+        help=(
+            "live-only: delay between entry quote attempts in the entry "
+            "window (seconds)"
+        ),
+    )
+    parser.add_argument(
+        "--live-exit-from-signal",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "live-only: measure the exit horizon from the signal print "
+            "timestamp instead of fill confirmation"
+        ),
+    )
+    parser.add_argument(
         "--notify",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -429,6 +450,7 @@ PRESETS: dict[str, dict[str, Any]] = {
     "canary-v8": CANARY_V8,
     "canary-v8-printcap10": CANARY_V8_PRINTCAP10,
     "canary-v8-printcap10-small": CANARY_V8_PRINTCAP10_SMALL,
+    "canary-v8-printcap10-small-v4": CANARY_V8_PRINTCAP10_SMALL_V4,
 }
 
 
@@ -523,6 +545,8 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         live_max_fee_sol=args.live_max_fee_sol,
         live_stop_loss_pct=args.live_stop_loss_pct,
         live_max_entry_premium_pct=args.live_max_entry_premium_pct,
+        live_entry_retry_s=args.live_entry_retry_s,
+        live_exit_from_signal=args.live_exit_from_signal,
     )
     return config
 
@@ -624,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--live-stop-loss-pct must be in [0, 1)")
         if args.live_max_entry_premium_pct < 0.0:
             raise SystemExit("--live-max-entry-premium-pct must be >= 0")
+        if args.live_entry_retry_s <= 0:
+            raise SystemExit("--live-entry-retry-s must be positive")
         # Resolve the same way the executor will: CLI flags win, otherwise
         # LIVE_PRIORITY_FEE_LAMPORTS / LIVE_JITO_TIP_LAMPORTS from .env apply.
         # Validating raw argparse values would let an environment fee exceed

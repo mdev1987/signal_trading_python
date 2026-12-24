@@ -704,7 +704,7 @@ class PersistenceMixin:
             # Sanitize every restored pool-locked timestamp, not only a
             # missing ``locked_last_*`` pair. Older code could persist marks
             # from before entry or after the holding deadline.
-            deadline = position.entry_ts + self.config.horizon_ms
+            deadline = self._exit_deadline(position)
 
             def valid_locked_mark(ts: object, px: object) -> bool:
                 """Validate one persisted pool-locked mark against the holding window."""
@@ -787,13 +787,13 @@ class PersistenceMixin:
                 self.live_blocked_reason = (
                     self.live_blocked_reason or "resumed_open_position"
                 )
-            if position.entry_ts + self.config.horizon_ms <= now:
+            if self._exit_deadline(position) <= now:
                 if self.config.mode == "live":
                     # ``run`` schedules the sell after intent recovery.
                     continue
                 # A restarted process cannot replay the missed window; close at
                 # the last known print, or write off if it is stale.
-                deadline = position.entry_ts + self.config.horizon_ms
+                deadline = self._exit_deadline(position)
                 exit_px = pick_exit_price(
                     self.prints[position.mint],
                     deadline,
@@ -905,6 +905,8 @@ class PersistenceMixin:
                     "live_max_entry_premium_pct": (
                         self.config.live_max_entry_premium_pct
                     ),
+                    "live_entry_retry_s": self.config.live_entry_retry_s,
+                    "live_exit_from_signal": self.config.live_exit_from_signal,
                 },
                 "stats": self.stats(),
                 "updated_at": int(time.time() * 1000),

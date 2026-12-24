@@ -627,6 +627,31 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 self._begin_quoted_open(pending, ts, px)
             else:
                 self._open(pending, ts, px)
+    def _exit_deadline(self, position: Position) -> int:
+        """Return the horizon deadline for one position.
+
+        Paper and the frozen live presets measure the horizon from fill/entry
+        confirmation (``entry_ts``). A live preset with
+        ``live_exit_from_signal`` anchors the horizon to the signal print
+        timestamp instead, matching the paper holding window. Paper ignores
+        the live flag; a signal timestamp after the fill is ignored so a
+        malformed record cannot extend the horizon.
+        """
+        anchor = position.entry_ts
+        if self.config.mode == "live" and self.config.live_exit_from_signal:
+            signal_ts = position.signal_ts
+            try:
+                signal_ts_int = (
+                    int(signal_ts) if signal_ts is not None else None
+                )
+            except (TypeError, ValueError, OverflowError):
+                signal_ts_int = None
+            if (
+                signal_ts_int is not None
+                and 0 < signal_ts_int <= position.entry_ts
+            ):
+                anchor = signal_ts_int
+        return anchor + self.config.horizon_ms
     def _track_pool_lock(
         self,
         position: Position,
@@ -643,7 +668,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
         while the position is still open; in-window out-of-order events remain
         in the mark history for min/max, but cannot replace the latest mark.
         """
-        deadline = position.entry_ts + self.config.horizon_ms
+        deadline = self._exit_deadline(position)
         if ts < position.entry_ts or ts > deadline:
             return
         if not position.pool_id:
@@ -1165,8 +1190,8 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
     def close_due(self, now_ms: int) -> None:
         """Close due paper positions or schedule due live exits at horizon."""
         for position in list(self.positions.values()):
-            deadline = position.entry_ts + self.config.horizon_ms
             if self.config.mode == "live":
+                deadline = self._exit_deadline(position)
                 reason: str | None = None
                 if position.exit_trigger_ts is not None:
                     reason = position.exit_trigger_reason or "horizon"
@@ -1178,6 +1203,7 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                 if reason is not None:
                     self._schedule_live_close(position, reason=reason)
                 continue
+            deadline = position.entry_ts + self.config.horizon_ms
             if now_ms < deadline:
                 continue
             exit_px = pick_exit_price(
@@ -1345,6 +1371,12 @@ class StreamMigrateLane(PersistenceMixin, NotificationMixin, QuoteHandlingMixin,
                     if c.live_max_entry_premium_pct > 0
                     else "off"
                 ),
+            )
+        if c.mode == "live":
+            LOGGER.info(
+                "  live exec entry retry %d ms | exit horizon anchored to %s",
+                round(c.live_entry_retry_s * 1000.0),
+                "signal print" if c.live_exit_from_signal else "fill",
             )
         LOGGER.info("  telegram  %s", "on" if self._notifier_ready else "off")
         LOGGER.info(

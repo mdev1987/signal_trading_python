@@ -28,6 +28,7 @@ from stream_migrate_lane import (  # noqa: E402
     CANARY_V8,
     CANARY_V8_PRINTCAP10,
     CANARY_V8_PRINTCAP10_SMALL,
+    CANARY_V8_PRINTCAP10_SMALL_V4,
     DEFAULT_URL,
     LIVE_STRATEGY_KEYS,
     STRATEGY_KEYS,
@@ -1352,6 +1353,26 @@ class QuoteGuardTests(unittest.TestCase):
             )
         )
 
+    def test_v4_fifteen_percent_premium_cap_boundary(self) -> None:
+        lane_kwargs = {
+            "mode": "live",
+            "entry_impact_source": "price",
+            "live_max_entry_premium_pct": 0.15,
+        }
+        # A quote just inside +15% passes; one above +15% is rejected before
+        # signing even though it is inside the symmetric 3x price gap.
+        self.assertIsNone(
+            self._reject_with(
+                lane_kwargs, self._bad_impact_row(price_sol=1.14e-6)
+            )
+        )
+        self.assertEqual(
+            self._reject_with(
+                lane_kwargs, self._bad_impact_row(price_sol=1.16e-6)
+            ),
+            "entry_quote_premium_cap",
+        )
+
     def test_live_entry_premium_cap_is_ignored_in_paper(self) -> None:
         # A shared .env may carry the live-only value; paper keeps its frozen
         # symmetric gap guard and must not reject this route.
@@ -2621,6 +2642,215 @@ class LiveRiskControlsTests(unittest.TestCase):
             in_amount=1_000_000_000,
             out_amount=30_000_000,
         )
+
+    def test_live_entry_retry_uses_configured_delay(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                entry_quote_not_ready_retries=1,
+                live_entry_retry_s=0.15,
+            )
+            prepared = _prepared_order()
+
+            class _RetryOnce(_FakeLiveExecutor):
+                async def prepare_buy(self, mint: str, notional_sol: float, **_kwargs):
+                    self.prepare_buy_calls.append((mint, notional_sol))
+                    if len(self.prepare_buy_calls) == 1:
+                        raise LiveExecutionError("quote_not_ready", "not indexed")
+                    return prepared
+
+            fake = _RetryOnce(entry=prepared)
+            lane.live = fake  # type: ignore[assignment]
+            now_ms = int(time.time() * 1000)
+            pending = PendingEntry(
+                mint="MINT",
+                trigger_ts=now_ms,
+                expires_ts=now_ms + 5_000,
+                liquidity_sol=40.0,
+                pool="pump-amm",
+                mcap_sol=None,
+            )
+            pending.accepted_ts = now_ms
+            lane.pending[pending.mint] = pending
+            slept: list[float] = []
+
+            async def fake_sleep(delay: float) -> None:
+                slept.append(delay)
+
+            with mock.patch("stream_lane.live.asyncio.sleep", new=fake_sleep):
+                await lane._quoted_open_live(pending, now_ms, 1e-6)
+            self.assertEqual(slept, [0.15])
+            self.assertIn("MINT", lane.positions)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_live_exit_horizon_can_anchor_to_signal_time(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                live_exit_from_signal=True,
+                live_close_retry_s=0.0,
+            )
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=9_999_000,
+                last_ts=10_000_000,
+            )
+            lane.positions["MINT"] = position
+            order = self._exit_order()
+            fake = _FakeLiveExecutor(
+                exit_order=order,
+                exit_fill=_fill_for(order, confirmed_at_ms=10_059_200),
+            )
+            lane.live = fake  # type: ignore[assignment]
+
+            # Signal-anchored deadline is 10_059_000; fill-anchored would be
+            # 10_060_000, so only the signal anchor is due here.
+            lane.close_due(10_059_100)
+            await asyncio.sleep(0.1)
+            self.assertEqual(fake.executed, ["exit"])
+            self.assertEqual(lane.trades[0]["exit_reason"], "horizon")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_live_exit_horizon_default_stays_on_fill_time(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                live_exit_from_signal=False,
+                live_close_retry_s=0.0,
+            )
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=9_999_000,
+                last_ts=10_000_000,
+            )
+            lane.positions["MINT"] = position
+            fake = _FakeLiveExecutor(exit_order=self._exit_order())
+            lane.live = fake  # type: ignore[assignment]
+
+            lane.close_due(10_059_100)
+            await asyncio.sleep(0.05)
+            self.assertEqual(fake.executed, [])
+            self.assertIn("MINT", lane.positions)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_signal_exit_anchor_bounds_locked_marks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_exit_from_signal=True)
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=9_999_000,
+                last_ts=10_000_000,
+                pool_id="POOL-A",
+                entry_pool_locked=True,
+            )
+            lane._track_pool_lock(
+                position, {"poolId": "POOL-A"}, 10_059_001, 2e-6
+            )
+            self.assertEqual(position.locked_marks_n, 0)
+            lane._track_pool_lock(
+                position, {"poolId": "POOL-A"}, 10_058_999, 1.5e-6
+            )
+            self.assertEqual(position.locked_marks_n, 1)
+            self.assertEqual(position.locked_last_ts, 10_058_999)
+
+    def test_signal_exit_anchor_bounds_restored_locked_marks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_exit_from_signal=True)
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=9_999_000,
+                last_ts=10_000_000,
+                pool_id="POOL-A",
+                entry_pool_locked=True,
+                locked_marks_n=1,
+                locked_marks_timestamp_valid=True,
+                locked_last_ts=10_059_500,
+                locked_last_px=2e-6,
+                locked_mark_min_px=1e-6,
+                locked_mark_min_ts=10_000_000,
+                locked_mark_max_px=1.5e-6,
+                locked_mark_max_ts=10_058_000,
+            )
+            lane.positions["MINT"] = position
+            lane.persist_state()
+
+            restored = _live_lane(tmp, live_exit_from_signal=True)
+            restored.load_state(now_ms=10_001_000)
+            restored_pos = restored.positions["MINT"]
+            # The stale post-anchor mark is discarded; the newest mark inside
+            # the signal-anchored window becomes the restored tail.
+            self.assertEqual(restored_pos.locked_last_ts, 10_058_000)
+            self.assertEqual(restored_pos.locked_last_px, 1.5e-6)
+            self.assertEqual(restored_pos.locked_mark_min_ts, 10_000_000)
+            self.assertEqual(restored_pos.locked_mark_max_ts, 10_058_000)
+
+    def test_signal_exit_anchor_ignores_future_or_malformed_signal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = _live_lane(tmp, live_exit_from_signal=True)
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=10_001_000,
+                last_ts=10_000_000,
+            )
+            self.assertEqual(lane._exit_deadline(position), 10_060_000)
+            position.signal_ts = "malformed"  # type: ignore[assignment]
+            self.assertEqual(lane._exit_deadline(position), 10_060_000)
+
+    def test_startup_live_exit_honors_signal_anchor(self) -> None:
+        async def scenario(tmp: str) -> None:
+            lane = _live_lane(
+                tmp,
+                live_exit_from_signal=True,
+                live_close_retry_s=0.0,
+            )
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=9_999_000,
+                last_ts=10_000_000,
+            )
+            lane.positions["MINT"] = position
+            order = self._exit_order()
+            fake = _FakeLiveExecutor(
+                exit_order=order,
+                exit_fill=_fill_for(order, confirmed_at_ms=10_059_200),
+            )
+            lane.live = fake  # type: ignore[assignment]
+
+            lane._schedule_startup_live_exits(10_059_100)
+            await asyncio.sleep(0.1)
+            self.assertEqual(fake.executed, ["exit"])
+            self.assertEqual(lane.trades[0]["exit_reason"], "horizon")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
+    def test_signal_exit_anchor_is_ignored_in_paper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lane = StreamMigrateLane(
+                LaneConfig(
+                    run_dir=Path(tmp),
+                    record_filters=False,
+                    horizon_ms=60_000,
+                    live_exit_from_signal=True,
+                ),
+                {},
+            )
+            position = self._position(
+                entry_ts=10_000_000,
+                signal_ts=9_990_000,
+                last_ts=10_000_000,
+                live=False,
+            )
+            lane.positions["MINT"] = position
+            # Paper still closes at entry_ts + horizon, not signal_ts + horizon.
+            lane.close_due(10_055_000)
+            self.assertIn("MINT", lane.positions)
 
     def test_stop_loss_exits_on_fresh_mark_before_horizon(self) -> None:
         async def scenario(tmp: str) -> None:
@@ -4784,6 +5014,8 @@ class CanaryPresetTests(unittest.TestCase):
         # change its exit or entry-guard rules.
         self.assertEqual(CANARY_V8["live_stop_loss_pct"], 0.0)
         self.assertEqual(CANARY_V8["live_max_entry_premium_pct"], 0.0)
+        self.assertEqual(CANARY_V8["live_entry_retry_s"], 0.4)
+        self.assertFalse(CANARY_V8["live_exit_from_signal"])
 
     def test_canary_preset_overwrites_cli_defaults(self) -> None:
         args = self._args()
@@ -4857,10 +5089,14 @@ class CanaryPresetTests(unittest.TestCase):
             {
                 "LANE_LIVE_STOP_LOSS_PCT": "0.4",
                 "LANE_LIVE_MAX_ENTRY_PREMIUM_PCT": "0.5",
+                "LANE_LIVE_ENTRY_RETRY_S": "0.15",
+                "LANE_LIVE_EXIT_FROM_SIGNAL": "1",
             }
         ).parse_args([])
         self.assertAlmostEqual(args.live_stop_loss_pct, 0.4)
         self.assertAlmostEqual(args.live_max_entry_premium_pct, 0.5)
+        self.assertAlmostEqual(args.live_entry_retry_s, 0.15)
+        self.assertTrue(args.live_exit_from_signal)
 
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / ".env"
@@ -4881,6 +5117,8 @@ class CanaryPresetTests(unittest.TestCase):
                 ["--live-stop-loss-pct", "-0.01"],
                 ["--live-stop-loss-pct", "1.0"],
                 ["--live-max-entry-premium-pct", "-0.01"],
+                ["--live-entry-retry-s", "0"],
+                ["--live-entry-retry-s", "-0.1"],
             ):
                 with self.subTest(extra=extra):
                     with self.assertRaises(SystemExit) as raised:
@@ -5106,6 +5344,87 @@ class CanaryPresetTests(unittest.TestCase):
         self.assertTrue(config["live_reclaim_ata_rent"])
         self.assertEqual(config["live_stop_loss_pct"], 0.40)
         self.assertEqual(config["live_max_entry_premium_pct"], 0.50)
+        self.assertEqual(config["live_entry_retry_s"], 0.4)
+        self.assertFalse(config["live_exit_from_signal"])
+        self.assertEqual(config["entry_impact_source"], "price")
+
+    def test_printcap10_small_v4_preset_matches_preregistration(self) -> None:
+        overrides = {
+            "live_max_entry_premium_pct": 0.15,
+            "live_entry_retry_s": 0.15,
+            "live_exit_from_signal": True,
+        }
+        for key, value in CANARY_V8_PRINTCAP10_SMALL.items():
+            if key in overrides:
+                continue
+            self.assertEqual(
+                CANARY_V8_PRINTCAP10_SMALL_V4[key],
+                value,
+                f"unexpected drift in {key}",
+            )
+        for key, value in overrides.items():
+            self.assertEqual(CANARY_V8_PRINTCAP10_SMALL_V4[key], value)
+        self.assertEqual(
+            set(CANARY_V8_PRINTCAP10_SMALL_V4),
+            set(CANARY_V8_PRINTCAP10_SMALL),
+        )
+
+    def test_printcap10_small_v4_preset_overrides_cli_and_weakening_flags(
+        self,
+    ) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small-v4",
+                "--run-dir",
+                "/tmp/canary-printcap10-small-v4",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+                "--live-max-entry-premium-pct",
+                "0.50",
+                "--live-entry-retry-s",
+                "0.4",
+                "--no-live-exit-from-signal",
+            ]
+        )
+        apply_preset(args)
+        for key, value in CANARY_V8_PRINTCAP10_SMALL_V4.items():
+            self.assertEqual(getattr(args, key), value)
+        self.assertEqual(
+            args.run_dir, Path("/tmp/canary-printcap10-small-v4")
+        )
+        self.assertFalse(args.execute)
+
+    def test_printcap10_small_v4_preset_freezes_the_v4_fingerprint(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--preset",
+                "canary-v8-printcap10-small-v4",
+                "--run-dir",
+                "/tmp/canary-printcap10-small-v4",
+                "--live-priority-fee-lamports",
+                "2000",
+                "--live-jito-tip-lamports",
+                "0",
+            ]
+        )
+        apply_preset(args)
+        lane = StreamMigrateLane(lane_config_from_args(args), {})
+        config = lane.strategy_config()
+        self.assertEqual(config["notional_sol"], 0.04)
+        self.assertEqual(config["live_max_notional_sol"], 0.04)
+        self.assertEqual(config["quote_slippage_bps"], 500)
+        self.assertEqual(config["quote_max_slippage_bps"], 1000)
+        self.assertEqual(config["live_slippage_bps"], 500)
+        self.assertEqual(config["live_max_slippage_bps"], 1000)
+        self.assertEqual(config["max_first_print_sol"], 10.0)
+        self.assertTrue(config["live_reclaim_ata_rent"])
+        self.assertEqual(config["live_stop_loss_pct"], 0.40)
+        self.assertEqual(config["live_max_entry_premium_pct"], 0.15)
+        self.assertEqual(config["live_entry_retry_s"], 0.15)
+        self.assertTrue(config["live_exit_from_signal"])
         self.assertEqual(config["entry_impact_source"], "price")
 
     def test_canary_preset_freezes_the_whole_fingerprint(self) -> None:
@@ -5157,6 +5476,8 @@ class CanaryPresetTests(unittest.TestCase):
                 "live_max_fee_sol": 0.0025,
                 "live_stop_loss_pct": 0.0,
                 "live_max_entry_premium_pct": 0.0,
+                "live_entry_retry_s": 0.4,
+                "live_exit_from_signal": False,
                 "live_base_url": DEFAULT_BASE_URL,
                 "live_allowlist": [],
                 "live_exclude_routers": ["dflow", "okx", "jupiterz"],

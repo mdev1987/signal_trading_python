@@ -143,6 +143,13 @@ class LaneConfig:
     # this fraction above the signal print (0 disables the asymmetric guard).
     live_stop_loss_pct: float = 0.0
     live_max_entry_premium_pct: float = 0.0
+    # Delay between live entry quote attempts. Paper keeps its own 400 ms
+    # retry loop; only the live path reads this.
+    live_entry_retry_s: float = 0.4
+    # When true, the live exit horizon is measured from the signal print
+    # timestamp instead of fill confirmation, matching the paper holding
+    # window. Off by default so frozen presets keep their original timing.
+    live_exit_from_signal: bool = False
     # Console status block cadence in seconds (0 disables). It only prints;
     # it never affects entries, exits or the sample.
     status_every_s: float = 300.0

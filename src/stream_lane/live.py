@@ -406,7 +406,7 @@ class LiveExecutionMixin:
                 break
             if int(time.time() * 1000) >= pending.expires_ts:
                 break
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(self.config.live_entry_retry_s)
         self.quote_inflight.discard(pending.mint)
         if not opened and self.pending.get(pending.mint) is pending:
             reason = rejection or (
@@ -1184,7 +1184,7 @@ class LiveExecutionMixin:
                     position,
                     reason=position.exit_trigger_reason or "horizon",
                 )
-            elif position.entry_ts + self.config.horizon_ms <= now_ms:
+            elif self._exit_deadline(position) <= now_ms:
                 self._schedule_live_close(position)
     def _schedule_live_close(
         self, position: Position, reason: str = "horizon"

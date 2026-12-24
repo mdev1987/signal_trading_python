@@ -142,7 +142,7 @@ class QuoteHandlingMixin:
         if position is not None:
             window = (
                 position.entry_ts,
-                position.entry_ts + self.config.horizon_ms,
+                self._exit_deadline(position),
             )
         elif pending is not None and pending.accepted_ts is not None:
             window = (
@@ -407,7 +407,7 @@ class QuoteHandlingMixin:
         )
         holding_window = (
             position.entry_ts,
-            position.entry_ts + self.config.horizon_ms,
+            self._exit_deadline(position),
         )
         direct = (
             self._direct_row(
@@ -517,7 +517,7 @@ class QuoteHandlingMixin:
         amount_raw = position.entry_out_amount
         holding_window = (
             position.entry_ts,
-            position.entry_ts + self.config.horizon_ms,
+            self._exit_deadline(position),
         )
         direct = self._direct_row(
             position.mint,

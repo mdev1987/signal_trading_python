@@ -60,7 +60,8 @@ uv.lock                     # pinned dependency resolution (including dev tools)
 oxfile.toml                 # paper app definition for oxmgr
 oxfile.canary.toml          # frozen canary-v8 definition (not approved/started)
 oxfile.canary.printcap10.toml # pre-registered canary-v8-printcap10 (0.1 SOL) definition (not approved/started)
-oxfile.canary.printcap10.small.toml # pre-registered canary-v8-printcap10-small (0.04 SOL) smoke definition
+oxfile.canary.printcap10.small.toml # pre-registered v3 canary-v8-printcap10-small (0.04 SOL) definition, completed sample on record
+oxfile.canary.printcap10.small.v4.toml # new pre-registered v4 small canary (0.04 SOL) definition, not approved/started
 ```
 
 ## Event pipeline and feed safety
@@ -260,7 +261,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `LANE_NOTIFY=1`).
 
 ## Canary gate readiness
 
-The standalone project includes three pre-registered live-canary presets with
+The standalone project includes four pre-registered live-canary presets with
 separate oxmgr definitions:
 
 - `oxfile.canary.toml` / `--preset canary-v8`: the original frozen canary
@@ -288,10 +289,22 @@ separate oxmgr definitions:
   `..._canary02_small_v2` (v2, `500..1000 bps`) directories are superseded
   with zero fills (v1 `BuyV2` slippage revert; v2 routed through the
   completed bonding curve and reverted `BondingCurveComplete` 6005) and are
-  not reused.
+  not reused. The v3 small run completed 11 closed live trades
+  (`5W/6L`, `-0.005873 SOL`) and was stopped after operator review; its run
+  directory and preset stay frozen on record.
+- `oxfile.canary.printcap10.small.v4.toml` /
+  `--preset canary-v8-printcap10-small-v4`: the new 0.04 SOL small preset
+  (`stream-migrate-canary-printcap10-small-v4`, run directory
+  `output/live/stream_migrate_v8_printcap10_canary02_small_v4`), documented at
+  `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md`. It inherits
+  v3 small but tightens the live entry-premium cap from `+50%` to `+15%`,
+  reduces the live quote-retry sleep from `400 ms` to `150 ms`, and anchors
+  the live exit horizon to the signal print timestamp instead of fill
+  confirmation. The completed v3 run is never reused or pooled.
 
-All three are **pre-registered only** and are never armed or started by the
-paper deployment. Complete validation and the activation checklist below
+All four are pre-registered definitions and are never armed or started by the
+paper deployment. The v3 small sample is completed and stopped; the remaining
+presets have no fills. Complete validation and the activation checklist below
 before considering any live canary. The paper lane must stay stopped while a
 canary runs on this host: both would share the PumpAPI websocket and double
 the Jupiter quote load.
@@ -341,30 +354,39 @@ The `canary-v8-printcap10-small` preset inherits every
 | paper quote slippage ladder | `500..1000 bps` (`quote_slippage_bps=500`, `quote_max_slippage_bps=1000`) |
 | live order slippage ladder | `500..1000 bps` (`live_slippage_bps=500`, `live_max_slippage_bps=1000`) |
 | live route policy | `excludeRouters=dflow,okx,jupiterz` (Metis only), `excludeDexes=Pump.fun`, every signed hop must be `Pump.fun Amm`; stale routes retried in the entry window |
+| live timing | entry quote retry `400 ms`; exit horizon anchored to fill confirmation |
 | files | new fingerprint/run directory; never pooled with `canary01`, `canary02`, the v1/v2 small runs or paper |
 
-The wider `500..1000 bps` ladder is a small-size execution amendment: the 0.1
-SOL `canary02` app was stopped after two entry attempts failed on-chain with
-`Slippage tolerance exceeded` at the frozen `50..100 bps` ladder before any
-fill was booked, and the v1 0.04 SOL small-canary attempt at `100..200 bps`
-reverted after the pump-amm `BuyV2` returned 1.45% fewer tokens than quoted.
-The v2 small attempt at `500..1000 bps` was routed by Jupiter/Dflow through
-the completed Pump.fun bonding curve and reverted `BondingCurveComplete`
-(6005) before any swap transfer. All three attempts produced zero fills and
-remain journaled in their own run directories. The v3 small preset adds live
-route hardening and journals `router`/`route_plan` on prepared intents; it is
-the smoke test. Switching to the 0.1 SOL `canary-v8-printcap10` preset later
-requires the smoke test to pass and explicit operator approval. On a
-definitive failed broadcast the lane reports the real failure reason (for
-example `live_swap_failed`) in `skips` instead of folding it into
-`entry_quote_unavailable`, and `prepared` intent rows record the executed
-`slippage_bps`, `router` and validated `route_plan`.
+The completed v3 small canary (`..._canary02_small_v3`, 11 closed live trades,
+stopped after operator review) stays frozen on record and is not reused. The
+new `canary-v8-printcap10-small-v4` preset inherits every v3 small value
+except:
+
+| item | value |
+|---|---|
+| app / run directory | `stream-migrate-canary-printcap10-small-v4` / `output/live/stream_migrate_v8_printcap10_canary02_small_v4` |
+| live entry premium cap | reject buy quote `> +15%` over signal print (`live_max_entry_premium_pct=0.15`) |
+| live entry retry cadence | `150 ms` (`live_entry_retry_s=0.15`) |
+| live exit horizon anchor | signal print timestamp (`live_exit_from_signal=True`) |
+| files | new fingerprint/run directory; never pooled with any earlier canary or paper |
+
+The v4 changes are live-rule changes from the v3 loss review, not a retune of
+an active sample: the v3 run had high entry premium correlated with losses
+and live exits landing later than paper because the horizon started at fill
+confirmation. Switching to the 0.1 SOL `canary-v8-printcap10` preset later
+requires a passing smoke run and explicit operator approval, including a new
+pre-registration/run directory if any rule differs from its stored
+fingerprint. On a definitive failed broadcast the lane reports the real
+failure reason (for example `live_swap_failed`) in `skips` instead of folding
+it into `entry_quote_unavailable`, and `prepared` intent rows record the
+executed `slippage_bps`, `router` and validated `route_plan`.
 
 ### Canary secret launcher
 
-All three oxmgr definitions (`oxfile.canary.toml`,
-`oxfile.canary.printcap10.toml` and `oxfile.canary.printcap10.small.toml`)
-launch the lane through `deploy/run_canary_secret.sh`.
+All four oxmgr definitions (`oxfile.canary.toml`,
+`oxfile.canary.printcap10.toml`, `oxfile.canary.printcap10.small.toml` and
+`oxfile.canary.printcap10.small.v4.toml`) launch the lane through
+`deploy/run_canary_secret.sh`.
 The wrapper reads `SOLANA_KEY_PASSWORD` from
 `~/.config/signals_trading/canary.keypass` (override with
 `SIGNALS_TRADING_CANARY_KEYPASS_FILE`), outside Git and `.env`. It fails closed
@@ -382,16 +404,17 @@ Never put the password in `.env`, `oxfile.canary*.toml`, Git, or a command-line
 argument.
 
 Activation checklist (all required before real funds are used, for any preset;
-new live rules require the new `canary-v8-printcap10-small` smoke preset or the
-0.1 SOL `canary-v8-printcap10` preset and their own run directories):
+new live rules require the new `canary-v8-printcap10-small-v4` smoke preset or
+the 0.1 SOL `canary-v8-printcap10` preset and their own run directories):
 
 - [ ] Dedicated small hot wallet funded for the canary (about `0.4 SOL` total);
       use the matching preset's fresh run directory, never reuse
       `stream_migrate_v8_printcap10_canary01` or another preset's directory.
 - [ ] New small canary runs use
-      `stream_migrate_v8_printcap10_canary02_small_v3`; the v1/v2 small
-      directories (`..._canary02_small`, `..._canary02_small_v2`) are
-      superseded with zero fills and are not reused.
+      `stream_migrate_v8_printcap10_canary02_small_v4`; the completed v3
+      directory (`..._canary02_small_v3`) and the v1/v2 directories
+      (`..._canary02_small`, `..._canary02_small_v2`) are frozen/superseded on
+      record and are not reused.
 - [ ] `SOLANA_RPC_URL` and wallet key configured; prefer the encrypted
       `SOLANA_PRIVATE_KEY_ENC` envelope with `SOLANA_KEY_PASSWORD` supplied by
       a secret launcher/environment (never stored in `.env` or Git).
@@ -399,8 +422,9 @@ new live rules require the new `canary-v8-printcap10-small` smoke preset or the
       the selected `oxfile.canary*.toml` does this; the paper `.env` stays
       `LIVE_TRADING_ENABLED=0`) and starts with `--mode live --execute` and
       the matching preset (`--preset canary-v8`,
-      `--preset canary-v8-printcap10` or
-      `--preset canary-v8-printcap10-small`).
+      `--preset canary-v8-printcap10`,
+      `--preset canary-v8-printcap10-small` or
+      `--preset canary-v8-printcap10-small-v4`).
 - [ ] The paper lane is stopped on this host while the canary runs, so the two
       lanes do not share the PumpAPI websocket or double Jupiter quote load.
 - [ ] Operator records the paper comparator before launch:
@@ -412,7 +436,8 @@ new live rules require the new `canary-v8-printcap10-small` smoke preset or the
 - [ ] Named operator watches the first session; stop rules from
       `docs/V8_LIVE_CANARY_PREREGISTRATION.md` (and
       `docs/V8_PRINTCAP10_LIVE_CANARY_PREREGISTRATION.md` /
-      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md` for the new
+      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V3.md` /
+      `docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md` for the
       presets) apply (≥95% confirmations, zero unknown broadcasts, latency p90
       ≤500 ms, 15/30-trade PnL/haircut gates, daily loss cap stops new
       entries).
@@ -439,7 +464,12 @@ oxmgr validate oxfile.canary.toml
 oxmgr apply oxfile.canary.toml
 oxmgr status stream-migrate-canary
 
-# Small 0.04 SOL smoke canary (new app and run directory):
+# v4 0.04 SOL smoke canary (new app and run directory):
+oxmgr validate oxfile.canary.printcap10.small.v4.toml
+oxmgr apply oxfile.canary.printcap10.small.v4.toml
+oxmgr status stream-migrate-canary-printcap10-small-v4
+
+# Completed v3 0.04 SOL smoke canary (kept on record, do not restart):
 oxmgr validate oxfile.canary.printcap10.small.toml
 oxmgr apply oxfile.canary.printcap10.small.toml
 oxmgr status stream-migrate-canary-printcap10-small

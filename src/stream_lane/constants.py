@@ -63,6 +63,10 @@ LIVE_STRATEGY_KEYS: tuple[str, ...] = (
     # its original semantics; a new preset can pin explicit values.
     "live_stop_loss_pct",
     "live_max_entry_premium_pct",
+    # Live execution timing controls. Frozen here so a resumed live run cannot
+    # silently change its entry retry cadence or its exit-horizon anchor.
+    "live_entry_retry_s",
+    "live_exit_from_signal",
 )
 
 
@@ -132,6 +136,11 @@ CANARY_V8: dict[str, Any] = {
     # semantics. A changed live rule requires a new preset and run directory.
     "live_stop_loss_pct": 0.0,
     "live_max_entry_premium_pct": 0.0,
+    # Pinned to the original live execution timing: 400 ms quote retry and an
+    # exit horizon measured from fill confirmation. New presets may change
+    # these only in a new pre-registration and run directory.
+    "live_entry_retry_s": 0.4,
+    "live_exit_from_signal": False,
 }
 
 
@@ -180,4 +189,24 @@ CANARY_V8_PRINTCAP10_SMALL: dict[str, Any] = {
     "quote_max_slippage_bps": 1000,
     "live_slippage_bps": 500,
     "live_max_slippage_bps": 1000,
+}
+
+
+# Small-size v8-printcap10 live canary v4. Supersedes
+# CANARY_V8_PRINTCAP10_SMALL (v3, 11 closed live trades, stopped and kept on
+# record; never pooled or resumed). Same 0.04 SOL size, 500..1000 bps
+# slippage ladder and Metis / Pump.fun Amm route policy, with three live-rule
+# changes from the v3 loss review:
+#   - tighter +15% live entry-premium cap (was +50%) because prepared quotes
+#     above +15% over the signal print accounted for the largest v3 losses;
+#   - 150 ms live quote-retry sleep (was 400 ms) to reduce the entry lag that
+#     inflated the premium;
+#   - live exit horizon anchored to the signal print timestamp rather than
+#     fill confirmation, aligning live holding time with the paper rule.
+# See docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md.
+CANARY_V8_PRINTCAP10_SMALL_V4: dict[str, Any] = {
+    **CANARY_V8_PRINTCAP10_SMALL,
+    "live_max_entry_premium_pct": 0.15,
+    "live_entry_retry_s": 0.15,
+    "live_exit_from_signal": True,
 }

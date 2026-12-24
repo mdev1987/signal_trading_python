@@ -1,0 +1,54 @@
+version = 1
+
+# Pre-registered v8-printcap10 SMALL-size live canary v4 (0.04 SOL)
+# definition — DO NOT apply/start until the activation gates in README.md and
+# docs/V8_PRINTCAP10_SMALL_LIVE_CANARY_PREREGISTRATION_V4.md are satisfied AND
+# the operator explicitly approves this v4 launch.
+#
+# This is a separate app and run directory from the paper lane, the frozen
+# canary01, the 0.1 SOL canary02 and the stopped v1/v2/v3 small runs:
+#   stream-migrate-canary-printcap10-small-v4
+#   output/live/stream_migrate_v8_printcap10_canary02_small_v4
+#
+# The canary-v8-printcap10-small-v4 preset inherits the v3 small preset
+# (0.04 SOL, 500..1000 bps slippage, Metis-only / Pump.fun Amm route policy,
+# 10 SOL first-print cap, +15% live entry-premium cap, -40% latched stop-loss,
+# ATA rent reclaim, max_open=1) with the three live-rule changes from the v3
+# loss review:
+#   - live entry premium cap tightened from +50% to +15%;
+#   - live entry quote retry sleep reduced from 400 ms to 150 ms;
+#   - live exit horizon anchored to the signal print timestamp instead of
+#     fill confirmation (matching the paper holding window).
+#
+# The completed v3 small run directory
+# (output/live/stream_migrate_v8_printcap10_canary02_small_v3, 11 closed live
+# trades) remains frozen on record and is never reused or pooled.
+#
+# Explicit priority fee and Jito tip are supplied here and frozen in the run
+# fingerprint. LIVE_TRADING_ENABLED=1 is required in addition to
+# --mode live --execute. A dedicated small wallet and SOLANA_RPC_URL must be
+# configured. The command runs deploy/run_canary_secret.sh, which reads
+# SOLANA_KEY_PASSWORD from ~/.config/signals_trading/canary.keypass
+# (0600/0400, outside Git and .env) and fails closed if the secret is missing
+# or unsafe.
+#
+# The paper lane must stay stopped while this canary runs on the same host:
+# both would share the PumpAPI websocket and double the Jupiter quote load.
+
+[[apps]]
+name = "stream-migrate-canary-printcap10-small-v4"
+command = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone/deploy/run_canary_secret.sh --mode live --execute --preset canary-v8-printcap10-small-v4 --live-priority-fee-lamports 2000 --live-jito-tip-lamports 10000 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/live/stream_migrate_v8_printcap10_canary02_small_v4"
+cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
+restart_policy = "always"
+max_restarts = 100
+crash_restart_limit = 5
+restart_delay_secs = 10
+stop_signal = "SIGTERM"
+stop_timeout_secs = 45
+unified_logs = true
+
+[apps.env]
+PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/mdev"
+PYTHONUNBUFFERED = "1"
+LIVE_TRADING_ENABLED = "1"
