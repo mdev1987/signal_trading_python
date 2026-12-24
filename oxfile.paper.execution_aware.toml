@@ -7,18 +7,19 @@ version = 1
 # never reuses or edits the earlier canary or paper run directories.
 #
 # The observation mode is additive and default-off (docs/EXECUTION_AWARE_PAPER.md
-# in the signals_trading_vector repository). It records mark_pnl, quoted_pnl
-# and execution_adjusted_pnl side by side in execution.jsonl using actual
-# Jupiter quotes, sampled live entry latency, executable slippage thresholds
-# and live-style fees/failures/retries. It does not change primary paper
-# entries, exits, marks, skips, balance or the strategy fingerprint.
+# in the signals_trading_vector repository). It records mark_pnl, quoted_pnl,
+# execution_adjusted_pnl and execution_expected_pnl side by side in
+# execution.jsonl using actual Jupiter quotes, sampled live entry and exit
+# latency, executable slippage thresholds, live-style fees/failures/retries and
+# restart-safe unavailable statuses. It does not change primary paper entries,
+# exits, marks, skips, balance or the strategy fingerprint.
 #
 # Keep all live apps stopped while this paper lane runs: only one process may
 # share the PumpAPI websocket and Jupiter quote account on this host.
 
 [[apps]]
 name = "stream-migrate-execution-aware-paper"
-command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --execution-aware-paper --quote-checks --entry-quote-required --execution-latency-seed 0 --execution-priority-fee-lamports 2000 --execution-jito-tip-lamports 10000 --execution-failure-probability 0 --execution-max-attempts 3 --execution-retry-delay-ms 500 --execution-slippage-bps 0 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/paper/stream_migrate_execution_aware_20261224"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --execution-aware-paper --quote-checks --entry-quote-required --execution-latency-seed 0 --execution-priority-fee-lamports 2000 --execution-jito-tip-lamports 10000 --execution-failure-probability 0 --execution-max-attempts 3 --execution-retry-delay-ms 500 --execution-slippage-bps 0 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/paper/stream_migrate_execution_aware_20261224_restart_safe"
 cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
 restart_policy = "always"
 max_restarts = 100
