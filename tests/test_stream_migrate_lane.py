@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import contextmanager
 import os
 import subprocess
 import sys
@@ -6583,6 +6584,18 @@ class ExecutionAwarePaperTests(unittest.TestCase):
         values.update(overrides)
         return LaneConfig(**values)
 
+    @staticmethod
+    @contextmanager
+    def _zero_latency():
+        with mock.patch(
+            "stream_lane.execution_aware.sample_entry_latency_ms",
+            return_value=0,
+        ), mock.patch(
+            "stream_lane.execution_aware.sample_exit_latency_ms",
+            return_value=0,
+        ):
+            yield
+
     async def _drain(self, lane: StreamMigrateLane) -> None:
         for _ in range(100):
             tasks = [t for t in list(lane.quote_tasks) if not t.done()]
@@ -6613,10 +6626,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             provider = quotes if quotes is not None else self._quotes()
             lane.quotes = provider
             base = int(time.time() * 1000)
-            with mock.patch(
-                "stream_lane.execution_aware.sample_entry_latency_ms",
-                return_value=0,
-            ):
+            with self._zero_latency():
                 lane.handle_raw(json.dumps(migrate(timestamp=base)))
                 lane.handle_raw(
                     json.dumps(buy(base + 100, 1e-6, notional=0.1))
@@ -6661,6 +6671,16 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             expected_exec_ret = (
                 (exit_value - entry_fee) / (0.1 + entry_fee) - 1.0
             )
+            expected_exit_expected = (
+                self.EXEC_SELL_OUT / 1_000_000_000
+            )
+            expected_expected_pnl = (
+                expected_exit_expected - entry_fee
+            ) - (0.1 + entry_fee)
+            expected_expected_ret = (
+                (expected_exit_expected - entry_fee) / (0.1 + entry_fee)
+                - 1.0
+            )
             self.assertAlmostEqual(row["mark_pnl"], expected_mark)
             self.assertAlmostEqual(row["mark_pnl_sol"], expected_mark)
             self.assertAlmostEqual(row["mark_return"], expected_mark_ret)
@@ -6675,6 +6695,18 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             )
             self.assertAlmostEqual(
                 row["execution_adjusted_return"], expected_exec_ret
+            )
+            self.assertAlmostEqual(
+                row["execution_expected_pnl"], expected_expected_pnl
+            )
+            self.assertAlmostEqual(
+                row["execution_expected_pnl_sol"], expected_expected_pnl
+            )
+            self.assertAlmostEqual(
+                row["execution_expected_return"], expected_expected_ret
+            )
+            self.assertGreater(
+                row["execution_expected_pnl"], row["execution_adjusted_pnl"]
             )
             self.assertEqual(row["quoted_status"], "ok")
             self.assertEqual(row["execution_status"], "ok")
@@ -6714,10 +6746,31 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 row["execution_exit"]["exit_threshold_out_amount"],
                 self._threshold(self.EXEC_SELL_OUT),
             )
+            self.assertEqual(
+                row["execution_expected_exit"]["exit_out_amount"],
+                self.EXEC_SELL_OUT,
+            )
+            self.assertEqual(
+                row["execution_expected_exit"]["entry_out_amount"],
+                self.EXEC_OUT,
+            )
+            self.assertEqual(
+                row["model"]["execution_adjusted_basis"],
+                "slippage_threshold",
+            )
+            self.assertEqual(
+                row["model"]["execution_expected_basis"],
+                "quote_out_amount",
+            )
+            self.assertFalse(row["model"]["failure_modeling_enabled"])
+            self.assertIsNone(row["confirmed_entry_fill_out_amount"])
+            self.assertIsNone(row["confirmed_exit_fill_out_amount"])
+            self.assertTrue(row["execution_exit"]["exit_fill_is_simulated"])
             self.assertIn("route_plan", row["entry_execution"]["entry_quote"])
             self.assertEqual(
                 row["model"]["entry_latency_ms"], 0
             )
+            self.assertEqual(row["model"]["exit_latency_ms"], 0)
             self.assertEqual(row["model"]["priority_fee_lamports"], 2_000)
             self.assertEqual(row["model"]["jito_tip_lamports"], 10_000)
 
@@ -6736,10 +6789,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                     )
                     lane.quotes = self._quotes()
                     base = int(time.time() * 1000)
-                    with mock.patch(
-                        "stream_lane.execution_aware.sample_entry_latency_ms",
-                        return_value=0,
-                    ):
+                    with self._zero_latency():
                         lane.handle_raw(json.dumps(migrate(timestamp=base)))
                         lane.handle_raw(
                             json.dumps(buy(base + 100, 1e-6, notional=0.1))
@@ -6823,10 +6873,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 # isolate the execution-aware observer's quote failure path.
                 lane.quotes = EntryFails()
                 base = int(time.time() * 1000)
-                with mock.patch(
-                    "stream_lane.execution_aware.sample_entry_latency_ms",
-                    return_value=0,
-                ):
+                with self._zero_latency():
                     pending = PendingEntry(
                         mint="MINT",
                         trigger_ts=base,
@@ -6906,10 +6953,7 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 )
                 lane.quotes = ReplayQuotes()
                 base = int(time.time() * 1000)
-                with mock.patch(
-                    "stream_lane.execution_aware.sample_entry_latency_ms",
-                    return_value=0,
-                ):
+                with self._zero_latency():
                     pending = PendingEntry(
                         mint="MINT",
                         trigger_ts=base,
@@ -6948,8 +6992,10 @@ class ExecutionAwarePaperTests(unittest.TestCase):
     def test_slippage_override_and_threshold_math(self) -> None:
         from stream_lane.execution_aware import (
             OBSERVED_LIVE_ENTRY_LATENCY_MS,
+            OBSERVED_LIVE_EXIT_LATENCY_MS,
             quote_threshold_out_amount,
             sample_entry_latency_ms,
+            sample_exit_latency_ms,
             tx_fee_components,
         )
 
@@ -7007,6 +7053,19 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             for ts in range(50)
         }
         self.assertGreater(len(samples), 1)
+        exit_first = sample_exit_latency_ms("MINT", 1_000, seed=7)
+        self.assertEqual(
+            exit_first, sample_exit_latency_ms("MINT", 1_000, seed=7)
+        )
+        self.assertIn(exit_first, OBSERVED_LIVE_EXIT_LATENCY_MS)
+        self.assertNotEqual(
+            exit_first, sample_exit_latency_ms("MINT", 1_000, seed=8)
+        )
+        exit_samples = {
+            sample_exit_latency_ms("MINT", ts, seed=7)
+            for ts in range(50)
+        }
+        self.assertGreater(len(exit_samples), 1)
 
     def test_paper_only_startup_rejections_and_flags(self) -> None:
         args = build_parser().parse_args([])
@@ -7127,17 +7186,16 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 restored.load_state(now_ms=int(time.time() * 1000))
             self.assertIn("fresh --run-dir", str(raised.exception))
 
-    def test_pending_observations_resume_and_rows_deduplicate(self) -> None:
+    def test_restart_marks_missed_exit_observation_unavailable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             async def scenario() -> StreamMigrateLane:
                 lane = StreamMigrateLane(self._config(tmp), {})
                 quotes = self._quotes()
                 lane.quotes = quotes
-                base = int(time.time() * 1000)
-                with mock.patch(
-                    "stream_lane.execution_aware.sample_entry_latency_ms",
-                    return_value=0,
-                ):
+                # Place the paper trade's horizon near wall-clock time so a
+                # restart ten seconds later is genuinely after its exit target.
+                base = int(time.time() * 1000) - 60_000
+                with self._zero_latency():
                     lane.handle_raw(json.dumps(migrate(timestamp=base)))
                     lane.handle_raw(
                         json.dumps(buy(base + 100, 1e-6, notional=0.1))
@@ -7169,15 +7227,20 @@ class ExecutionAwarePaperTests(unittest.TestCase):
 
             asyncio.run(scenario())
             restored = StreamMigrateLane(self._config(tmp), {})
-            restored.quotes = self._quotes()
+            restored_quotes = self._quotes()
+            restored.quotes = restored_quotes
+            resume_now = int(time.time() * 1000) + 10_000
 
             async def resume() -> None:
-                restored.load_state(now_ms=int(time.time() * 1000))
+                restored.load_state(now_ms=resume_now)
                 self.assertEqual(len(restored._execution_pending), 1)
-                restored._resume_execution_paper()
+                restored._resume_execution_paper(now_ms=resume_now)
                 await self._drain(restored)
 
             asyncio.run(resume())
+            # No current quote may be substituted for the missed history.
+            self.assertEqual(restored_quotes.entry_calls, 0)
+            self.assertEqual(restored_quotes.sell_calls, [])
             rows = [
                 json.loads(line)
                 for line in (Path(tmp) / "execution.jsonl")
@@ -7186,23 +7249,156 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 if line.strip()
             ]
             self.assertEqual(len(rows), 1)
-            self.assertIsNotNone(rows[0]["quoted_pnl"])
-            self.assertIsNotNone(rows[0]["execution_adjusted_pnl"])
+            row = rows[0]
+            self.assertIsNotNone(row["mark_pnl"])
+            self.assertIsNone(row["quoted_pnl"])
+            self.assertEqual(
+                row["quoted_status"],
+                "exit_observation_unavailable_after_restart",
+            )
+            self.assertIsNone(row["execution_adjusted_pnl"])
+            self.assertIsNone(row["execution_expected_pnl"])
+            self.assertEqual(
+                row["execution_status"],
+                "exit_observation_unavailable_after_restart",
+            )
+            self.assertEqual(row["entry_execution"]["status"], "ok")
+            self.assertIsNone(row["quoted_exit"]["observed_at_ms"])
             # A second restart restores the durable row and does not duplicate.
             again = StreamMigrateLane(self._config(tmp), {})
             again.load_state(now_ms=int(time.time() * 1000))
             self.assertEqual(len(again.execution_trades), 1)
+            summary = again.execution_summary()
+            self.assertEqual(summary["closed"], 1)
+            self.assertEqual(summary["quoted_closed"], 0)
+            self.assertEqual(summary["execution_closed"], 0)
+            self.assertEqual(summary["execution_expected_closed"], 0)
+            self.assertEqual(summary["quoted_coverage_pct"], 0.0)
+            self.assertEqual(summary["execution_coverage_pct"], 0.0)
+            self.assertEqual(summary["incomplete_trades"], 1)
+            self.assertEqual(summary["unresolved_pending_closes"], 0)
             self.assertEqual(
-                again.execution_summary()["closed"], 1
+                summary["skipped_statuses"],
+                {"exit_observation_unavailable_after_restart": 1},
             )
             self.assertEqual(len(again._execution_pending), 0)
             again.write_summary(force=True)
+            persisted = json.loads(
+                (Path(tmp) / "summary.json").read_text(encoding="utf-8")
+            )["execution_aware"]
+            self.assertEqual(persisted["closed"], 1)
+            self.assertEqual(persisted["execution_coverage_pct"], 0.0)
+
+    def test_restart_marks_missed_entry_observation_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> None:
+                lane = StreamMigrateLane(self._config(tmp), {})
+                lane.quotes = self._quotes()
+                base = int(time.time() * 1000)
+                # Keep the entry observer unspawned with a defined target in
+                # the near past by restart time, while the position horizon is
+                # still open.
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=500,
+                ), mock.patch.object(
+                    lane, "_schedule_execution_entry", return_value=None
+                ):
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                    self.assertIn("MINT", lane.positions)
+                state = json.loads(
+                    (Path(tmp) / "state.json").read_text(encoding="utf-8")
+                )
+                entry = next(iter(state["execution_entries"].values()))
+                self.assertEqual(entry["status"], "pending")
+
+            asyncio.run(scenario())
+            restored = StreamMigrateLane(self._config(tmp), {})
+            restored_quotes = self._quotes()
+            restored.quotes = restored_quotes
+            resume_now = int(time.time() * 1000) + 2_000
+
+            async def resume() -> None:
+                restored.load_state(now_ms=resume_now)
+                restored._resume_execution_paper(now_ms=resume_now)
+                await self._drain(restored)
+                key = next(iter(restored._execution_entries))
+                self.assertEqual(
+                    restored._execution_entries[key]["status"],
+                    "entry_observation_unavailable_after_restart",
+                )
+                self.assertEqual(
+                    restored._execution_entries[key]["error"],
+                    "target_ts_passed_before_restart",
+                )
+                # No current buy quote was fetched for the missed history.
+                self.assertEqual(restored_quotes.entry_calls, 0)
+
+            asyncio.run(resume())
+
+    def test_exit_latency_delays_execution_sell_quote_and_is_audited(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> dict:
+                lane = StreamMigrateLane(self._config(tmp), {})
+                lane.quotes = self._quotes()
+                base = int(time.time() * 1000)
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=0,
+                ), mock.patch(
+                    "stream_lane.execution_aware.sample_exit_latency_ms",
+                    return_value=120,
+                ):
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(buy(base + 30_000, 2e-6, notional=0.1))
+                    )
+                    started = time.monotonic()
+                    lane.close_due(base + 60_100)
+                    await self._drain(lane)
+                    elapsed = time.monotonic() - started
+                self.assertGreaterEqual(elapsed, 0.08)
+                return json.loads(
+                    (Path(tmp) / "execution.jsonl")
+                    .read_text(encoding="utf-8")
+                    .strip()
+                )
+
+            row = asyncio.run(scenario())
+            self.assertEqual(row["model"]["exit_latency_ms"], 120)
             self.assertEqual(
-                json.loads(
-                    (Path(tmp) / "summary.json").read_text(encoding="utf-8")
-                )["execution_aware"]["closed"],
-                1,
+                row["model"]["exit_target_ts"], row["exit_ts"] + 120
             )
+            self.assertEqual(
+                len(row["model"]["exit_latency_distribution"]), 16
+            )
+            self.assertEqual(
+                row["model"]["exit_latency_distribution"][0], 433
+            )
+            self.assertEqual(
+                row["model"]["exit_latency_distribution"][-1], 1021
+            )
+            self.assertEqual(row["execution_status"], "ok")
+            self.assertIsNotNone(row["execution_exit"]["observed_at_ms"])
+            self.assertIsNotNone(row["quoted_exit"]["observed_at_ms"])
+            self.assertIsNotNone(row["execution_expected_pnl"])
 
 
 if __name__ == "__main__":

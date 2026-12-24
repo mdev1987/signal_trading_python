@@ -8,14 +8,21 @@ Jupiter with live-style latency and Solana transaction costs:
 * ``mark_pnl`` - the existing paper mark ``pnl_sol``;
 * ``quoted_pnl`` - the actual Jupiter entry quote output sold through the
   actual Jupiter sell quote at the paper exit time, with no extra cost;
-* ``execution_adjusted_pnl`` - the expected token output from an actual buy
-  quote taken after a sampled live signal-to-fill delay, sold through an actual
-  sell quote at exit time at the quote's slippage threshold, minus network,
-  priority and Jito tip fees, with quote failures, retries and optional
-  modeled on-chain failures.
+* ``execution_adjusted_pnl`` - the conservative token output from an actual
+  buy quote taken after a sampled live signal-to-fill delay, executed at the
+  quote's slippage threshold (``otherAmountThreshold``), sold through an actual
+  sell quote taken after a sampled live exit delay at the quote's slippage
+  threshold, minus network, priority and Jito tip fees, with quote failures,
+  retries and optional modeled on-chain failures.
+* ``execution_expected_pnl`` - the same path using the quotes' expected output
+  (``outAmount``) instead of the conservative slippage threshold, reported
+  separately so the expected and conservative scenarios are never conflated.
 
 Every closed-trade observation is appended durably to ``execution.jsonl`` with
-the three PnL metrics side by side and the full quote/fee/retry audit.
+the three PnL metrics side by side (plus the expected-output variant) and the
+full quote/fee/retry audit. Pending observations whose target time passed while
+the process was down are recorded as unavailable after restart instead of being
+priced with a current quote.
 """
 
 from __future__ import annotations
@@ -57,6 +64,40 @@ OBSERVED_LIVE_ENTRY_LATENCY_MS: tuple[int, ...] = (
     1632,
 )
 
+# Observed live exit delays (close trigger/deadline -> confirmed sell fill), in
+# ms, from the 16 successful horizon exits in the canary01 (4), small v3 (11)
+# and small v4 (1, signal-anchored) live runs. This spans the live close path:
+# prepare/quote, sign, broadcast and confirmed execution. The v4 stop-loss
+# failure-and-retry path is deliberately excluded because it is a failure case,
+# not a successful first-attempt horizon exit.
+OBSERVED_LIVE_EXIT_LATENCY_MS: tuple[int, ...] = (
+    433,
+    578,
+    588,
+    631,
+    638,
+    644,
+    704,
+    711,
+    718,
+    734,
+    758,
+    805,
+    811,
+    815,
+    883,
+    1021,
+)
+
+# Restart-safe observation statuses. A missing historical quote must never be
+# replaced by a quote fetched after a process restart.
+ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART = (
+    "entry_observation_unavailable_after_restart"
+)
+EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART = (
+    "exit_observation_unavailable_after_restart"
+)
+
 # Live v3/v4/v5 canary priority fee and Jito tip per transaction.
 DEFAULT_EXECUTION_PRIORITY_FEE_LAMPORTS = 2_000
 DEFAULT_EXECUTION_JITO_TIP_LAMPORTS = 10_000
@@ -85,6 +126,22 @@ def sample_entry_latency_ms(
     if not distribution:
         return 0
     index = _digest_u64(seed, mint, int(entry_ts), "entry_latency") % len(
+        distribution
+    )
+    return int(distribution[index])
+
+
+def sample_exit_latency_ms(
+    mint: str,
+    entry_ts: int,
+    *,
+    seed: int = 0,
+    distribution: tuple[int, ...] = OBSERVED_LIVE_EXIT_LATENCY_MS,
+) -> int:
+    """Deterministically sample one live-style exit delay for a trade."""
+    if not distribution:
+        return 0
+    index = _digest_u64(seed, mint, int(entry_ts), "exit_latency") % len(
         distribution
     )
     return int(distribution[index])
@@ -278,6 +335,43 @@ class ExecutionAwareMixin:
         """Stable key for one closed/open paper trade."""
         return f"{mint}:{int(entry_ts)}"
 
+    def _ensure_execution_exit_timing(self, job: dict[str, Any]) -> None:
+        """Fill in the sampled exit delay and target time for one close job."""
+        if job.get("exit_latency_ms") is None:
+            job["exit_latency_ms"] = sample_exit_latency_ms(
+                str(job["mint"]),
+                int(job["entry_ts"]),
+                seed=self.config.execution_latency_seed,
+            )
+        if job.get("exit_target_ts") is None:
+            job["exit_target_ts"] = int(job["exit_ts"]) + int(
+                job["exit_latency_ms"]
+            )
+
+    @staticmethod
+    def _mark_execution_entry_unavailable_after_restart(
+        record: dict[str, Any], now_ms: int
+    ) -> None:
+        """Mark a pending entry observation whose target passed while down."""
+        target_ts = int(record.get("target_ts") or now_ms)
+        record.update(
+            {
+                "status": ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART,
+                "observed_at_ms": None,
+                "unavailable_at_ms": int(now_ms),
+                "observation_delay_ms": max(0, int(now_ms) - target_ts),
+                "entry_quote": None,
+                "entry_quote_out_amount": None,
+                "exec_out_amount": None,
+                "entry_fee_components": None,
+                "entry_failed_fees_sol": 0.0,
+                "entry_fee_sol": 0.0,
+                "attempts": record.get("attempts") or [],
+                "error": "target_ts_passed_before_restart",
+                "updated_at": int(now_ms),
+            }
+        )
+
     def _prepare_execution_entry(self, position: Any) -> bool:
         """Register the planned entry-latency observation before persistence."""
         if not self._execution_aware_enabled():
@@ -367,6 +461,7 @@ class ExecutionAwareMixin:
                 int(job["entry_ts"]),
                 seed=self.config.execution_latency_seed,
             )
+            now_ms = int(time.time() * 1000)
             record = {
                 "status": "pending",
                 "key": key,
@@ -378,10 +473,19 @@ class ExecutionAwareMixin:
                 "target_ts": int(job["entry_ts"]) + latency_ms,
                 "attempts": [],
                 "entry_fee_sol": 0.0,
-                "created_at": int(time.time() * 1000),
+                "created_at": now_ms,
             }
+            if now_ms >= int(record["target_ts"]):
+                # The historical entry window passed before any observation
+                # was captured. Never substitute a current quote for it.
+                self._mark_execution_entry_unavailable_after_restart(
+                    record, now_ms
+                )
             self._execution_entries[key] = record
-        if key in self._execution_entry_tasks:
+        if (
+            record.get("status") != "pending"
+            or key in self._execution_entry_tasks
+        ):
             return
         snapshot = {
             "mint": str(job["mint"]),
@@ -663,11 +767,18 @@ class ExecutionAwareMixin:
         if not self._execution_aware_enabled():
             return None
         key = self._execution_key(position.mint, int(trade["entry_ts"]))
+        exit_latency_ms = sample_exit_latency_ms(
+            position.mint,
+            int(trade["entry_ts"]),
+            seed=self.config.execution_latency_seed,
+        )
         self._execution_pending[key] = {
             "key": key,
             "mint": position.mint,
             "entry_ts": int(trade["entry_ts"]),
             "exit_ts": int(trade["exit_ts"]),
+            "exit_latency_ms": exit_latency_ms,
+            "exit_target_ts": int(trade["exit_ts"]) + exit_latency_ms,
             "exit_reason": trade.get("exit_reason"),
             "trigger_ts": int(position.trigger_ts),
             "notional_sol": float(position.notional_sol),
@@ -735,6 +846,7 @@ class ExecutionAwareMixin:
         model_failures: bool,
     ) -> dict[str, Any]:
         """Fetch an actual sell quote with retries and optional modeled failures."""
+        started_at_ms = int(time.time() * 1000)
         max_attempts = max(1, int(self.config.execution_max_attempts))
         retry_s = max(0.0, self.config.execution_retry_delay_ms / 1000.0)
         failure_probability = float(self.config.execution_failure_probability)
@@ -856,6 +968,8 @@ class ExecutionAwareMixin:
                 "effective_slippage_bps": effective_bps,
                 "total_fee_sol": total_fee_sol,
                 "attempts": attempts,
+                "started_at_ms": started_at_ms,
+                "observed_at_ms": int(time.time() * 1000),
                 "error": None,
             }
 
@@ -875,40 +989,108 @@ class ExecutionAwareMixin:
             "effective_slippage_bps": None,
             "total_fee_sol": total_fee_sol,
             "attempts": attempts,
+            "started_at_ms": started_at_ms,
+            "observed_at_ms": int(time.time() * 1000),
             "error": last_error,
         }
 
+    async def _execution_delayed_sell_quote(
+        self,
+        *,
+        mint: str,
+        amount_raw: int,
+        key: str,
+        entry_ts: int,
+        phase: str,
+        model_failures: bool,
+        target_ts: int,
+        exit_latency_ms: int,
+    ) -> dict[str, Any]:
+        """Wait the sampled live exit delay, then fetch an actual sell quote."""
+        remaining_ms = int(target_ts) - int(time.time() * 1000)
+        # As with the entry wait, never sleep beyond the sampled delay even if
+        # an event timestamp is ahead of wall-clock time.
+        remaining_ms = min(remaining_ms, max(0, int(exit_latency_ms)))
+        if remaining_ms > 0:
+            await asyncio.sleep(remaining_ms / 1000.0)
+        result = await self._execution_sell_quote(
+            mint=mint,
+            amount_raw=amount_raw,
+            key=key,
+            entry_ts=entry_ts,
+            phase=phase,
+            model_failures=model_failures,
+        )
+        result["target_ts"] = int(target_ts)
+        result["exit_latency_ms"] = int(exit_latency_ms)
+        result["observation_delay_ms"] = max(
+            0, int(result.get("observed_at_ms") or 0) - int(target_ts)
+        )
+        return result
+
     async def _execution_close_observer(self, key: str) -> None:
-        """Price quoted and execution-adjusted exits at the actual close time."""
+        """Price quoted and execution-adjusted exits at their target times."""
         job = self._execution_pending.get(key)
         if not job:
             return
         job = dict(job)
+        self._ensure_execution_exit_timing(job)
         mint = str(job["mint"])
         entry_ts = int(job["entry_ts"])
         notional = float(job["notional_sol"])
+        exit_ts = int(job["exit_ts"])
+        exit_latency_ms = int(job["exit_latency_ms"])
+        exit_target_ts = int(job["exit_target_ts"])
+        quoted_restart_unavailable = bool(
+            job.get("quoted_unavailable_after_restart")
+        )
+        exec_restart_unavailable = bool(
+            job.get("execution_unavailable_after_restart")
+        )
         try:
-            self._ensure_execution_entry_for_job(job)
-            entry_task = self._execution_entry_tasks.get(key)
-            if entry_task is not None and not entry_task.done():
-                try:
-                    await asyncio.shield(entry_task)
-                except Exception:  # noqa: BLE001 - recorded via entry state
-                    pass
+            if not exec_restart_unavailable:
+                self._ensure_execution_entry_for_job(job)
+                entry_task = self._execution_entry_tasks.get(key)
+                if entry_task is not None and not entry_task.done():
+                    try:
+                        await asyncio.shield(entry_task)
+                    except Exception:  # noqa: BLE001 - recorded via entry state
+                        pass
             entry = dict(self._execution_entries.get(key) or {})
-
-            quoted: dict[str, Any]
-            primary_amount = job.get("entry_out_amount")
             entry_status = entry.get("status")
+            if entry_status == "pending":
+                now_ms = int(time.time() * 1000)
+                if now_ms >= int(entry.get("target_ts") or now_ms):
+                    self._mark_execution_entry_unavailable_after_restart(
+                        entry, now_ms
+                    )
+                    self._execution_entries[key] = entry
+                    entry_status = entry.get("status")
+
+            primary_amount = job.get("entry_out_amount")
             exec_amount = (
                 int(entry["exec_out_amount"])
                 if entry_status == "ok" and entry.get("exec_out_amount")
                 else None
             )
-            # Both exit quotes are taken concurrently at the actual close time.
+            expected_entry_amount = (
+                entry.get("entry_quote_out_amount")
+                if entry_status == "ok"
+                else None
+            )
+            expected_amount = (
+                int(expected_entry_amount)
+                if expected_entry_amount and int(expected_entry_amount) > 0
+                else None
+            )
             quote_task = None
             sell_task = None
-            if primary_amount and int(primary_amount) > 0:
+            expected_sell_task = None
+            if (
+                primary_amount
+                and int(primary_amount) > 0
+                and not quoted_restart_unavailable
+            ):
                 quote_task = self._execution_sell_quote(
                     mint=mint,
                     amount_raw=int(primary_amount),
@@ -917,27 +1099,75 @@ class ExecutionAwareMixin:
                     phase="exit_quoted",
                     model_failures=False,
                 )
-            if exec_amount:
-                sell_task = self._execution_sell_quote(
+            if exec_amount and not exec_restart_unavailable:
+                sell_task = self._execution_delayed_sell_quote(
                     mint=mint,
                     amount_raw=exec_amount,
                     key=key,
                     entry_ts=entry_ts,
                     phase="exit_exec",
                     model_failures=True,
+                    target_ts=exit_target_ts,
+                    exit_latency_ms=exit_latency_ms,
                 )
+            if (
+                expected_amount
+                and not exec_restart_unavailable
+                and expected_amount != exec_amount
+            ):
+                expected_sell_task = self._execution_delayed_sell_quote(
+                    mint=mint,
+                    amount_raw=expected_amount,
+                    key=key,
+                    entry_ts=entry_ts,
+                    phase="exit_exec",
+                    model_failures=True,
+                    target_ts=exit_target_ts,
+                    exit_latency_ms=exit_latency_ms,
+                )
+            named_tasks = []
+            if quote_task is not None:
+                named_tasks.append(("quoted", quote_task))
+            if sell_task is not None:
+                named_tasks.append(("exec", sell_task))
+            if expected_sell_task is not None:
+                named_tasks.append(("expected", expected_sell_task))
             gathered = await asyncio.gather(
-                *[
-                    task
-                    for task in (quote_task, sell_task)
-                    if task is not None
-                ]
+                *[task for _, task in named_tasks]
             )
-            results_iter = iter(gathered)
-            qres = next(results_iter) if quote_task is not None else None
-            eres = next(results_iter) if sell_task is not None else None
+            result_map = {
+                name: result
+                for (name, _), result in zip(named_tasks, gathered)
+            }
+            qres = result_map.get("quoted")
+            eres = result_map.get("exec")
+            xres = result_map.get("expected")
+            if (
+                xres is None
+                and expected_amount
+                and expected_amount == exec_amount
+            ):
+                xres = eres
 
-            if qres is not None:
+            if quoted_restart_unavailable:
+                quoted = {
+                    "status": EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART,
+                    "pnl_sol": None,
+                    "return": None,
+                    "exit_out_amount": None,
+                    "threshold_out_amount": None,
+                    "amount_raw": (
+                        int(primary_amount) if primary_amount else None
+                    ),
+                    "target_ts": exit_ts,
+                    "observed_at_ms": None,
+                    "unavailable_at_ms": job.get(
+                        "quoted_unavailable_observed_at_ms"
+                    ),
+                    "error": "exit_ts_passed_before_restart",
+                    "result": None,
+                }
+            elif qres is not None:
                 if qres["ok"]:
                     qret, qpnl = quote_return(notional, qres["out_amount"])
                     quoted = {
@@ -947,6 +1177,12 @@ class ExecutionAwareMixin:
                         "exit_out_amount": qres["out_amount"],
                         "threshold_out_amount": qres["threshold_out_amount"],
                         "amount_raw": int(primary_amount),
+                        "target_ts": exit_ts,
+                        "observed_at_ms": qres.get("observed_at_ms"),
+                        "observation_delay_ms": max(
+                            0,
+                            int(qres.get("observed_at_ms") or 0) - exit_ts,
+                        ),
                         "result": qres,
                     }
                 else:
@@ -957,6 +1193,8 @@ class ExecutionAwareMixin:
                         "exit_out_amount": None,
                         "threshold_out_amount": None,
                         "amount_raw": int(primary_amount),
+                        "target_ts": exit_ts,
+                        "observed_at_ms": qres.get("observed_at_ms"),
                         "error": qres["error"],
                         "result": qres,
                     }
@@ -968,18 +1206,44 @@ class ExecutionAwareMixin:
                     "exit_out_amount": None,
                     "threshold_out_amount": None,
                     "amount_raw": None,
+                    "target_ts": exit_ts,
+                    "observed_at_ms": None,
                     "error": "paper entry quote has no out_amount",
                     "result": None,
                 }
 
             executed: dict[str, Any]
             if entry_status == "ok" and entry.get("exec_out_amount"):
-                assert eres is not None
                 entry_fee = float(entry.get("entry_fee_sol") or 0.0)
-                if eres["ok"]:
+                if exec_restart_unavailable:
+                    executed = {
+                        "status": EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART,
+                        "pnl_sol": None,
+                        "return": None,
+                        "expected_pnl_sol": None,
+                        "expected_return": None,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": None,
+                        "exit_fee_sol": 0.0,
+                        "expected_entry_out_amount": expected_entry_amount,
+                        "expected_exit_out_amount": None,
+                        "amount_raw": int(entry["exec_out_amount"]),
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": None,
+                        "unavailable_at_ms": job.get(
+                            "execution_unavailable_observed_at_ms"
+                        ),
+                        "error": "exit_target_ts_passed_before_restart",
+                        "result": None,
+                    }
+                elif eres is not None and eres["ok"]:
                     exit_value_sol = (
                         float(eres["threshold_out_amount"] or 0)
                         / LAMPORTS_PER_SOL
+                    )
+                    expected_exit_value_sol = (
+                        float(eres["out_amount"] or 0) / LAMPORTS_PER_SOL
                     )
                     exit_fee = float(eres["total_fee_sol"])
                     eret, epnl = execution_adjusted_return_pnl(
@@ -988,22 +1252,43 @@ class ExecutionAwareMixin:
                         exit_value_sol=exit_value_sol,
                         exit_fee_sol=exit_fee,
                     )
+                    xret, xpnl = execution_adjusted_return_pnl(
+                        notional_sol=notional,
+                        entry_fee_sol=entry_fee,
+                        exit_value_sol=expected_exit_value_sol,
+                        exit_fee_sol=exit_fee,
+                    )
                     executed = {
                         "status": "ok",
                         "pnl_sol": epnl,
                         "return": eret,
+                        "expected_pnl_sol": xpnl,
+                        "expected_return": xret,
                         "entry_value_sol": notional,
                         "entry_fee_sol": entry_fee,
                         "exit_value_sol": exit_value_sol,
+                        "expected_exit_value_sol": expected_exit_value_sol,
                         "exit_fee_sol": exit_fee,
+                        "expected_entry_out_amount": expected_entry_amount,
+                        "expected_exit_out_amount": eres["out_amount"],
                         "exit_fill_out_amount": eres["out_amount"],
+                        "exit_fill_is_simulated": True,
+                        "confirmed_fill_out_amount": None,
                         "exit_threshold_out_amount": eres[
                             "threshold_out_amount"
                         ],
                         "amount_raw": int(entry["exec_out_amount"]),
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": eres.get("observed_at_ms"),
+                        "observation_delay_ms": eres.get(
+                            "observation_delay_ms"
+                        ),
                         "result": eres,
                     }
-                elif eres["status"] == "execution_failure_exhausted":
+                elif (
+                    eres is not None
+                    and eres["status"] == "execution_failure_exhausted"
+                ):
                     # The sale never landed within the modeled retry budget.
                     # Book the conservative liquidation failure: tokens stuck,
                     # all incurred fees paid.
@@ -1018,29 +1303,65 @@ class ExecutionAwareMixin:
                         "status": eres["status"],
                         "pnl_sol": epnl,
                         "return": eret,
+                        "expected_pnl_sol": epnl,
+                        "expected_return": eret,
                         "entry_value_sol": notional,
                         "entry_fee_sol": entry_fee,
                         "exit_value_sol": 0.0,
                         "exit_fee_sol": exit_fee,
+                        "expected_entry_out_amount": expected_entry_amount,
+                        "expected_exit_out_amount": None,
                         "exit_fill_out_amount": None,
                         "exit_threshold_out_amount": None,
                         "amount_raw": int(entry["exec_out_amount"]),
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": eres.get("observed_at_ms"),
+                        "observation_delay_ms": eres.get(
+                            "observation_delay_ms"
+                        ),
                         "error": eres["error"],
                         "result": eres,
                     }
                 else:
                     executed = {
-                        "status": eres["status"],
+                        "status": (
+                            eres["status"]
+                            if eres is not None
+                            else "quote_unavailable"
+                        ),
                         "pnl_sol": None,
                         "return": None,
+                        "expected_pnl_sol": None,
+                        "expected_return": None,
                         "entry_value_sol": notional,
                         "entry_fee_sol": entry_fee,
                         "exit_value_sol": None,
-                        "exit_fee_sol": eres["total_fee_sol"],
+                        "exit_fee_sol": (
+                            eres["total_fee_sol"]
+                            if eres is not None
+                            else 0.0
+                        ),
+                        "expected_entry_out_amount": expected_entry_amount,
+                        "expected_exit_out_amount": None,
                         "exit_fill_out_amount": None,
                         "exit_threshold_out_amount": None,
                         "amount_raw": int(entry["exec_out_amount"]),
-                        "error": eres["error"],
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": (
+                            eres.get("observed_at_ms")
+                            if eres is not None
+                            else None
+                        ),
+                        "observation_delay_ms": (
+                            eres.get("observation_delay_ms")
+                            if eres is not None
+                            else None
+                        ),
+                        "error": (
+                            eres["error"]
+                            if eres is not None
+                            else "execution_exit_quote_missing"
+                        ),
                         "result": eres,
                     }
             elif entry_status == "execution_failure_exhausted":
@@ -1052,6 +1373,8 @@ class ExecutionAwareMixin:
                     "status": entry_status,
                     "pnl_sol": -entry_fee,
                     "return": eret,
+                    "expected_pnl_sol": -entry_fee,
+                    "expected_return": eret,
                     "entry_value_sol": notional,
                     "entry_fee_sol": entry_fee,
                     "exit_value_sol": 0.0,
@@ -1059,26 +1382,216 @@ class ExecutionAwareMixin:
                     "error": entry.get("error"),
                     "result": None,
                 }
-            elif entry_status == "entry_quote_unavailable":
+            elif entry_status in (
+                "entry_quote_unavailable",
+                ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART,
+            ):
+                status = (
+                    EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART
+                    if exec_restart_unavailable
+                    else entry_status
+                )
                 executed = {
-                    "status": entry_status,
+                    "status": status,
                     "pnl_sol": None,
                     "return": None,
+                    "expected_pnl_sol": None,
+                    "expected_return": None,
+                    "error": (
+                        "exit_target_ts_passed_before_restart"
+                        if exec_restart_unavailable
+                        else entry.get("error")
+                    ),
+                    "entry_status": entry_status,
+                    "result": None,
+                }
+            else:
+                status = (
+                    EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART
+                    if exec_restart_unavailable
+                    else (
+                        "entry_observation_missing"
+                        if entry_status is None
+                        else str(entry_status)
+                    )
+                )
+                executed = {
+                    "status": status,
+                    "pnl_sol": None,
+                    "return": None,
+                    "expected_pnl_sol": None,
+                    "expected_return": None,
+                    "error": (
+                        "exit_target_ts_passed_before_restart"
+                        if exec_restart_unavailable
+                        else entry.get("error")
+                    ),
+                    "entry_status": entry_status,
+                    "result": None,
+                }
+
+            expected_executed: dict[str, Any]
+            if entry_status == "ok" and exec_amount:
+                entry_fee = float(entry.get("entry_fee_sol") or 0.0)
+                if exec_restart_unavailable:
+                    expected_executed = {
+                        "status": EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART,
+                        "pnl_sol": None,
+                        "return": None,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": None,
+                        "exit_fee_sol": 0.0,
+                        "entry_out_amount": expected_amount,
+                        "exit_out_amount": None,
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": None,
+                        "unavailable_at_ms": job.get(
+                            "execution_unavailable_observed_at_ms"
+                        ),
+                        "error": "exit_target_ts_passed_before_restart",
+                        "result": None,
+                    }
+                elif xres is not None and xres["ok"]:
+                    expected_exit_value_sol = (
+                        float(xres["out_amount"] or 0) / LAMPORTS_PER_SOL
+                    )
+                    expected_exit_fee = float(xres["total_fee_sol"])
+                    xret, xpnl = execution_adjusted_return_pnl(
+                        notional_sol=notional,
+                        entry_fee_sol=entry_fee,
+                        exit_value_sol=expected_exit_value_sol,
+                        exit_fee_sol=expected_exit_fee,
+                    )
+                    expected_executed = {
+                        "status": "ok",
+                        "pnl_sol": xpnl,
+                        "return": xret,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": expected_exit_value_sol,
+                        "exit_fee_sol": expected_exit_fee,
+                        "entry_out_amount": expected_amount,
+                        "exit_out_amount": xres["out_amount"],
+                        "exit_threshold_out_amount": xres[
+                            "threshold_out_amount"
+                        ],
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": xres.get("observed_at_ms"),
+                        "observation_delay_ms": xres.get(
+                            "observation_delay_ms"
+                        ),
+                        "result": xres,
+                    }
+                elif xres is not None and xres["status"] == "execution_failure_exhausted":
+                    expected_exit_fee = float(xres["total_fee_sol"])
+                    xret, xpnl = execution_adjusted_return_pnl(
+                        notional_sol=notional,
+                        entry_fee_sol=entry_fee,
+                        exit_value_sol=0.0,
+                        exit_fee_sol=expected_exit_fee,
+                    )
+                    expected_executed = {
+                        "status": xres["status"],
+                        "pnl_sol": xpnl,
+                        "return": xret,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": 0.0,
+                        "exit_fee_sol": expected_exit_fee,
+                        "entry_out_amount": expected_amount,
+                        "exit_out_amount": None,
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": xres.get("observed_at_ms"),
+                        "observation_delay_ms": xres.get(
+                            "observation_delay_ms"
+                        ),
+                        "error": xres.get("error"),
+                        "result": xres,
+                    }
+                else:
+                    expected_executed = {
+                        "status": (
+                            xres["status"]
+                            if xres is not None
+                            else "quote_unavailable"
+                        ),
+                        "pnl_sol": None,
+                        "return": None,
+                        "entry_value_sol": notional,
+                        "entry_fee_sol": entry_fee,
+                        "exit_value_sol": None,
+                        "exit_fee_sol": (
+                            float(xres["total_fee_sol"])
+                            if xres is not None
+                            else 0.0
+                        ),
+                        "entry_out_amount": expected_amount,
+                        "exit_out_amount": None,
+                        "target_ts": exit_target_ts,
+                        "observed_at_ms": (
+                            xres.get("observed_at_ms")
+                            if xres is not None
+                            else None
+                        ),
+                        "error": (
+                            xres.get("error")
+                            if xres is not None
+                            else "expected_exit_quote_missing"
+                        ),
+                        "result": xres,
+                    }
+            elif entry_status == "execution_failure_exhausted":
+                entry_fee = float(entry.get("entry_fee_sol") or 0.0)
+                eret = -entry_fee / notional if notional > 0 else -1.0
+                expected_executed = {
+                    "status": entry_status,
+                    "pnl_sol": -entry_fee,
+                    "return": eret,
+                    "entry_value_sol": notional,
+                    "entry_fee_sol": entry_fee,
+                    "exit_value_sol": 0.0,
+                    "exit_fee_sol": 0.0,
+                    "entry_out_amount": expected_amount,
+                    "exit_out_amount": None,
                     "error": entry.get("error"),
                     "result": None,
                 }
             else:
-                executed = {
-                    "status": (
-                        "entry_observation_missing"
-                        if entry_status is None
-                        else str(entry_status)
-                    ),
+                expected_status = (
+                    EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART
+                    if exec_restart_unavailable
+                    else (
+                        ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART
+                        if entry_status == ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART
+                        else (
+                            "entry_observation_missing"
+                            if entry_status is None
+                            else str(entry_status)
+                        )
+                    )
+                )
+                expected_executed = {
+                    "status": expected_status,
                     "pnl_sol": None,
                     "return": None,
-                    "error": entry.get("error"),
+                    "entry_out_amount": expected_amount,
+                    "exit_out_amount": None,
+                    "error": (
+                        "exit_target_ts_passed_before_restart"
+                        if exec_restart_unavailable
+                        else entry.get("error")
+                    ),
+                    "entry_status": entry_status,
+                    "target_ts": exit_target_ts,
+                    "observed_at_ms": None,
+                    "unavailable_at_ms": job.get(
+                        "execution_unavailable_observed_at_ms"
+                    ),
                     "result": None,
                 }
+            executed["expected_pnl_sol"] = expected_executed.get("pnl_sol")
+            executed["expected_return"] = expected_executed.get("return")
 
             row = {
                 "kind": "execution_trade",
@@ -1086,7 +1599,7 @@ class ExecutionAwareMixin:
                 "mint": mint,
                 "trigger_ts": job.get("trigger_ts"),
                 "entry_ts": entry_ts,
-                "exit_ts": job.get("exit_ts"),
+                "exit_ts": exit_ts,
                 "exit_reason": job.get("exit_reason"),
                 "notional_sol": notional,
                 "entry_px": job.get("entry_px"),
@@ -1099,8 +1612,9 @@ class ExecutionAwareMixin:
                 "entry_pool_id": job.get("entry_pool_id") or None,
                 "entry_pool_locked": job.get("entry_pool_locked"),
                 "entry_quote_attempts": job.get("entry_quote_attempts"),
-                # Three PnL conventions side by side. Both the short requested
-                # names and the explicit _sol/_return names are recorded.
+                # Three PnL conventions side by side, plus the expected-output
+                # variant. Both the short requested names and the explicit
+                # _sol/_return names are recorded.
                 "mark_pnl": job.get("mark_pnl_sol"),
                 "mark_pnl_sol": job.get("mark_pnl_sol"),
                 "mark_return": job.get("mark_return"),
@@ -1108,17 +1622,49 @@ class ExecutionAwareMixin:
                 "quoted_pnl_sol": quoted.get("pnl_sol"),
                 "quoted_return": quoted.get("return"),
                 "quoted_status": quoted.get("status"),
+                "quoted_exit_target_ts": exit_ts,
+                "quoted_exit_observed_at_ms": quoted.get("observed_at_ms"),
                 "execution_adjusted_pnl": executed.get("pnl_sol"),
                 "execution_adjusted_pnl_sol": executed.get("pnl_sol"),
                 "execution_adjusted_return": executed.get("return"),
+                "execution_expected_pnl": expected_executed.get(
+                    "pnl_sol"
+                ),
+                "execution_expected_pnl_sol": expected_executed.get(
+                    "pnl_sol"
+                ),
+                "execution_expected_return": expected_executed.get(
+                    "return"
+                ),
+                "execution_expected_status": expected_executed.get(
+                    "status"
+                ),
                 "execution_status": executed.get("status"),
+                "confirmed_entry_fill_out_amount": None,
+                "confirmed_exit_fill_out_amount": None,
+                "execution_exit_target_ts": exit_target_ts,
+                "execution_exit_observed_at_ms": executed.get(
+                    "observed_at_ms"
+                ),
                 "entry_execution": entry,
                 "quoted_exit": quoted,
                 "execution_exit": executed,
+                "execution_expected_exit": expected_executed,
                 "model": {
                     "entry_latency_ms": entry.get("latency_ms"),
-                    "latency_distribution": list(
+                    "entry_latency_distribution": list(
                         OBSERVED_LIVE_ENTRY_LATENCY_MS
+                    ),
+                    "exit_latency_ms": exit_latency_ms,
+                    "exit_latency_distribution": list(
+                        OBSERVED_LIVE_EXIT_LATENCY_MS
+                    ),
+                    "exit_target_ts": exit_target_ts,
+                    "execution_exit_observed_at_ms": executed.get(
+                        "observed_at_ms"
+                    ),
+                    "execution_exit_observation_delay_ms": executed.get(
+                        "observation_delay_ms"
                     ),
                     "latency_seed": int(
                         self.config.execution_latency_seed
@@ -1132,6 +1678,9 @@ class ExecutionAwareMixin:
                     "failure_probability": float(
                         self.config.execution_failure_probability
                     ),
+                    "failure_modeling_enabled": (
+                        float(self.config.execution_failure_probability) > 0
+                    ),
                     "max_attempts": int(self.config.execution_max_attempts),
                     "retry_delay_ms": int(
                         self.config.execution_retry_delay_ms
@@ -1139,6 +1688,8 @@ class ExecutionAwareMixin:
                     "slippage_override_bps": int(
                         self.config.execution_slippage_bps
                     ),
+                    "execution_adjusted_basis": "slippage_threshold",
+                    "execution_expected_basis": "quote_out_amount",
                     "ata_rent_sol_reported": float(ATA_RENT_SOL),
                 },
                 "recorded_at": int(time.time() * 1000),
@@ -1178,11 +1729,94 @@ class ExecutionAwareMixin:
         self._seen_execution_trades.add(key)
         self.execution_trades.append(row)
 
-    def _resume_execution_paper(self) -> None:
-        """Resume pending execution observations after a state restore."""
+    def _resume_execution_paper(self, now_ms: int | None = None) -> None:
+        """Resume pending execution observations after a state restore.
+
+        A pending quote whose target time already passed while the process was
+        down is marked unavailable after restart. A current quote is never
+        substituted for a missed historical observation.
+        """
         if not self._execution_aware_enabled():
             return
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        changed = False
+        for key, record in list(self._execution_entries.items()):
+            if record.get("status") != "pending":
+                continue
+            latency_ms = record.get("latency_ms")
+            if latency_ms is None:
+                latency_ms = sample_entry_latency_ms(
+                    str(record.get("mint") or ""),
+                    int(record.get("entry_ts") or 0),
+                    seed=self.config.execution_latency_seed,
+                )
+                record["latency_ms"] = int(latency_ms)
+                changed = True
+            target_ts = record.get("target_ts")
+            if target_ts is None:
+                target_ts = int(record.get("entry_ts") or 0) + int(
+                    latency_ms
+                )
+                record["target_ts"] = int(target_ts)
+                changed = True
+            if now >= int(target_ts):
+                self._mark_execution_entry_unavailable_after_restart(
+                    record, now
+                )
+                changed = True
         for key in list(self._execution_pending):
+            job = self._execution_pending[key]
+            before_timing = (
+                job.get("exit_latency_ms"),
+                job.get("exit_target_ts"),
+            )
+            self._ensure_execution_exit_timing(job)
+            if (
+                job.get("exit_latency_ms"),
+                job.get("exit_target_ts"),
+            ) != before_timing:
+                changed = True
+            if key not in self._execution_entries:
+                latency_ms = sample_entry_latency_ms(
+                    str(job["mint"]),
+                    int(job["entry_ts"]),
+                    seed=self.config.execution_latency_seed,
+                )
+                now_entry = {
+                    "status": "pending",
+                    "key": key,
+                    "mint": str(job["mint"]),
+                    "entry_ts": int(job["entry_ts"]),
+                    "trigger_ts": int(
+                        job.get("trigger_ts", job["entry_ts"])
+                    ),
+                    "notional_sol": float(job["notional_sol"]),
+                    "latency_ms": latency_ms,
+                    "target_ts": int(job["entry_ts"]) + latency_ms,
+                    "attempts": [],
+                    "entry_fee_sol": 0.0,
+                    "created_at": now,
+                }
+                if now >= int(now_entry["target_ts"]):
+                    self._mark_execution_entry_unavailable_after_restart(
+                        now_entry, now
+                    )
+                self._execution_entries[key] = now_entry
+                changed = True
+            exit_ts = int(job["exit_ts"])
+            exit_target_ts = int(job["exit_target_ts"])
+            if now >= exit_ts and not job.get(
+                "quoted_unavailable_after_restart"
+            ):
+                job["quoted_unavailable_after_restart"] = True
+                job["quoted_unavailable_observed_at_ms"] = now
+                changed = True
+            if now >= exit_target_ts and not job.get(
+                "execution_unavailable_after_restart"
+            ):
+                job["execution_unavailable_after_restart"] = True
+                job["execution_unavailable_observed_at_ms"] = now
+                changed = True
             self._schedule_execution_close(key)
         for position in self.positions.values():
             key = self._execution_key(position.mint, position.entry_ts)
@@ -1190,14 +1824,27 @@ class ExecutionAwareMixin:
             if record is None:
                 self._prepare_execution_entry(position)
                 record = self._execution_entries.get(key)
+                changed = True
             if record and record.get("status") == "pending":
-                self._schedule_execution_entry(position)
+                target_ts = int(
+                    record.get("target_ts")
+                    or int(record["entry_ts"])
+                    + int(record.get("latency_ms") or 0)
+                )
+                if now >= target_ts:
+                    self._mark_execution_entry_unavailable_after_restart(
+                        record, now
+                    )
+                    changed = True
+                else:
+                    self._schedule_execution_entry(position)
+        if changed:
+            self.persist_state()
 
     def execution_summary(self) -> dict[str, Any]:
-        """Aggregate the three execution-aware PnL conventions if available."""
+        """Aggregate the execution-aware PnL conventions and coverage."""
         rows = self.execution_trades
-        if not rows:
-            return {"closed": 0}
+        closed = len(rows)
         mark = [float(r.get("mark_pnl_sol") or 0.0) for r in rows]
         quoted = [
             float(r["quoted_pnl_sol"])
@@ -1209,21 +1856,67 @@ class ExecutionAwareMixin:
             for r in rows
             if r.get("execution_adjusted_pnl_sol") is not None
         ]
+        expected = [
+            float(r["execution_expected_pnl_sol"])
+            for r in rows
+            if r.get("execution_expected_pnl_sol") is not None
+        ]
+
+        def coverage(count: int) -> float | None:
+            return round(100.0 * count / closed, 2) if closed else None
+
+        execution_statuses = sorted(
+            {
+                str(r.get("execution_status"))
+                for r in rows
+                if r.get("execution_status") is not None
+            }
+        )
+        quoted_statuses = sorted(
+            {
+                str(r.get("quoted_status"))
+                for r in rows
+                if r.get("quoted_status") is not None
+            }
+        )
         return {
-            "closed": len(rows),
+            "closed": closed,
             "quoted_closed": len(quoted),
             "execution_closed": len(executed),
+            "execution_expected_closed": len(expected),
+            "quoted_coverage_pct": coverage(len(quoted)),
+            "execution_coverage_pct": coverage(len(executed)),
+            "execution_expected_coverage_pct": coverage(len(expected)),
+            "incomplete_trades": sum(
+                1
+                for r in rows
+                if r.get("quoted_pnl_sol") is None
+                or r.get("execution_adjusted_pnl_sol") is None
+            ),
+            "unresolved_pending_closes": len(self._execution_pending),
+            "unresolved_pending_entries": sum(
+                1
+                for record in self._execution_entries.values()
+                if record.get("status") == "pending"
+            ),
             "mark_pnl_sol": sum(mark),
             "quoted_pnl_sol": sum(quoted) if quoted else 0.0,
             "execution_adjusted_pnl_sol": sum(executed)
             if executed
             else 0.0,
+            "execution_expected_pnl_sol": sum(expected)
+            if expected
+            else 0.0,
             "skipped_statuses": {
                 status: sum(
                     1 for r in rows if r.get("execution_status") == status
                 )
-                for status in sorted(
-                    {str(r.get("execution_status")) for r in rows}
+                for status in execution_statuses
+            },
+            "quoted_skipped_statuses": {
+                status: sum(
+                    1 for r in rows if r.get("quoted_status") == status
                 )
+                for status in quoted_statuses
             },
         }

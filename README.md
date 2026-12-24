@@ -239,34 +239,53 @@ PYTHONPATH=src .venv/bin/python src/stream_migrate_lane.py \
   --run-dir output/paper/stream_migrate_execution_aware_YYYYMMDD
 ```
 
-Each closed trade is appended to `execution.jsonl` with three PnL conventions
-side by side:
+Each closed trade is appended to `execution.jsonl` with three primary PnL
+conventions side by side plus an expected-output variant:
 
 - `mark_pnl` — the existing paper trade mark (`pnl_sol` on `trades.jsonl`).
 - `quoted_pnl` — actual Jupiter entry quote output sold through an actual
   Jupiter sell quote taken at the paper exit time; no extra fees or slippage
   haircut.
-- `execution_adjusted_pnl` — an actual Jupiter buy quote taken after a
-  deterministically sampled delay from the 17 observed live signal-to-fill
-  delays (722–1632 ms), executed at the quote's slippage threshold
-  (`otherAmountThreshold` / `slippageBps`, or `LANE_EXECUTION_SLIPPAGE_BPS`),
-  sold through an actual Jupiter sell quote at the paper exit time at its
-  slippage threshold, minus modeled network fee, priority fee and Jito tip on
-  each transaction, with quote failures, retries and optional per-attempt
-  modeled on-chain failures. Failed transactions pay network + priority fee;
-  the Jito tip is only paid when the bundle lands. ATA rent is reported
-  separately (recoverable capital, not a swap cost). Only quotes whose source
-  is Jupiter are accepted; replay quotes are rejected.
+- `execution_adjusted_pnl` — the conservative path: an actual Jupiter buy
+  quote taken after a deterministically sampled delay from the 17 observed
+  live signal-to-fill delays (722–1632 ms), executed at the quote's slippage
+  threshold (`otherAmountThreshold` / `slippageBps`, or the override), sold
+  through an actual Jupiter sell quote taken after a deterministically sampled
+  live exit delay from the 16 observed successful horizon exits (433–1021 ms)
+  at its slippage threshold, minus modeled network fee, priority fee and Jito
+  tip on each transaction, with quote failures, retries and optional
+  per-attempt modeled on-chain failures. Failed transactions pay network +
+  priority fee; the Jito tip is only paid when the bundle lands. ATA rent is
+  reported separately (recoverable capital, not a swap cost). Only quotes
+  whose source is Jupiter are accepted; replay quotes are rejected.
+- `execution_expected_pnl` — the same execution path using each quote's
+  expected output (`outAmount`) instead of the conservative slippage
+  threshold, reported separately so expected and conservative fills are never
+  conflated. Because this is paper-only, `confirmed_entry_fill_out_amount`
+  and `confirmed_exit_fill_out_amount` are explicit nulls; quote-derived
+  simulation fills are marked `exit_fill_is_simulated`.
 
 The row carries the full audit under `entry_execution`, `quoted_exit`,
-`execution_exit` and `model`: quote latency/impact/router/route plan, expected
-output and slippage threshold, attempt list with errors/retries, fee
-components, `observation_delay_ms`, and statuses such as `ok`,
-`entry_quote_unavailable`, `quote_unavailable` or
-`execution_failure_exhausted`. Observations are persisted in `state.json`
-until recorded, so a restart resumes pending entry/close observations and
-deduplicates rows already in `execution.jsonl`. A replayed/closed-trade row
-must never be edited into `trades.jsonl` or `quotes.jsonl`.
+`execution_exit`, `execution_expected_exit` and `model`: quote
+latency/impact/router/route plan, expected output and slippage threshold,
+sampled entry and exit delays, target and observed timestamps, attempt list
+with errors/retries, fee components, `observation_delay_ms`, and statuses such
+as `ok`, `entry_quote_unavailable`, `quote_unavailable`,
+`execution_failure_exhausted`, `entry_observation_unavailable_after_restart`
+or `exit_observation_unavailable_after_restart`. Observations are persisted in
+`state.json` until recorded. On restart, a pending entry/exit observation whose
+target time already passed while the process was down is recorded as
+unavailable after restart with null PnL; it is never priced with a current
+post-restart quote. Pending future targets resume, and rows already in
+`execution.jsonl` are deduplicated. A replayed/closed-trade row must never be
+edited into `trades.jsonl` or `quotes.jsonl`.
+
+`summary.json["execution_aware"]` reports sums alongside completion coverage
+(`closed`, `quoted_closed`, `execution_closed`,
+`execution_expected_closed`, `quoted_coverage_pct`, `execution_coverage_pct`,
+`execution_expected_coverage_pct`, `incomplete_trades`, unresolved pending
+counts and status counts). Evaluate coverage and skipped statuses together
+with aggregate PnL; incomplete observations are not silently treated as fills.
 
 Useful environment flags (all off/neutral by default in `.env.example`):
 `LANE_EXECUTION_AWARE_PAPER`, `LANE_EXECUTION_LATENCY_SEED`,
