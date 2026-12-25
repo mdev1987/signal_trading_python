@@ -1,0 +1,37 @@
+version = 1
+
+# Paper-only entry-delay sensitivity sweep for the frozen v8-printcap10 lane.
+#
+# Fresh run directory only. It never reuses, edits or pools the baseline
+# 100-trade dataset in
+# output/paper/stream_migrate_execution_aware_20261224_defer_fixed.
+#
+# Strategy parameters (entry/exit rules, marks, skips) are unchanged. Only
+# observer settings differ from the baseline paper run:
+#   --execution-entry-delay-sweep             (five distinct actual quotes at
+#                                              100/250/500/750/1000 ms after entry_ts)
+#   --execution-max-concurrent-quotes 6       (main entry observer + five sweep intervals)
+#   --execution-quote-budget-per-trade 14     (5 + 3 * max_attempts retry headroom)
+#
+# LIVE_TRADING_ENABLED=0 is supplied below and there is no --mode live or
+# --execute flag. Keep all live apps stopped while this paper lane runs: only
+# one process may share the PumpAPI websocket and Jupiter quote account on
+# this host.
+
+[[apps]]
+name = "stream-migrate-entry-delay-sweep-paper"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --execution-aware-paper --execution-entry-delay-sweep --quote-checks --entry-quote-required --execution-latency-seed 0 --execution-priority-fee-lamports 2000 --execution-jito-tip-lamports 10000 --execution-failure-probability 0 --execution-max-attempts 3 --execution-retry-delay-ms 500 --execution-slippage-bps 0 --execution-max-concurrent-quotes 6 --execution-quote-budget-per-trade 14 --execution-max-primary-defer-ms 2000 --execution-observer-queue-timeout-s 0 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/paper/stream_migrate_entry_delay_sweep_20261225"
+cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
+restart_policy = "always"
+max_restarts = 100
+crash_restart_limit = 5
+restart_delay_secs = 10
+stop_signal = "SIGTERM"
+stop_timeout_secs = 45
+unified_logs = true
+
+[apps.env]
+PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/mdev"
+PYTHONUNBUFFERED = "1"
+LIVE_TRADING_ENABLED = "0"
