@@ -237,6 +237,10 @@ class StreamMigrateLane(
             if pending.in_flight:
                 continue
             if self.pending.pop(mint, None) is pending:
+                if pending.accepted_ts is not None:
+                    self._abandon_execution_entry_delay_sweep(
+                        mint, pending.accepted_ts
+                    )
                 cleared += 1
                 self._direct_snapshots.pop(mint, None)
                 self._direct_locked_snapshots.pop(mint, None)
@@ -653,6 +657,9 @@ class StreamMigrateLane(
                 if pending.pool_id
                 else None
             )
+            # Optional paper-only sweep starts its clocks at this original
+            # accepted print event, independently of the primary quote/open.
+            self._start_execution_entry_delay_sweep(pending, ts, px)
             if self.config.mode == "live" or (
                 self.quotes is not None and self.config.entry_quote_required
             ):
@@ -861,6 +868,9 @@ class StreamMigrateLane(
                 if rejection is None:
                     if self.pending.get(pending.mint) is not pending:
                         self.skips["entry_quote_cancelled"] += 1
+                        self._abandon_execution_entry_delay_sweep(
+                            pending.mint, entry_ts
+                        )
                         break
                     if not self.feed_health.healthy:
                         self.skips["entry_quote_feed_unhealthy"] += 1
@@ -879,6 +889,9 @@ class StreamMigrateLane(
                 # re-enter it.
                 if self.pending.pop(pending.mint, None) is pending:
                     self.skips[rejection] += 1
+                    self._abandon_execution_entry_delay_sweep(
+                        pending.mint, entry_ts
+                    )
                     self._direct_snapshots.pop(pending.mint, None)
                     self._direct_locked_snapshots.pop(pending.mint, None)
                 self.quote_inflight.discard(pending.mint)
@@ -898,6 +911,9 @@ class StreamMigrateLane(
                         # cannot restart the loop, and count a distinct reason.
                         self.skips["entry_quote_not_ready"] += 1
                         self.pending.pop(pending.mint, None)
+                        self._abandon_execution_entry_delay_sweep(
+                            pending.mint, entry_ts
+                        )
                         self._direct_snapshots.pop(pending.mint, None)
                         self._direct_locked_snapshots.pop(pending.mint, None)
                         self.quote_inflight.discard(pending.mint)
@@ -912,6 +928,10 @@ class StreamMigrateLane(
                 break
             await asyncio.sleep(0.4)
         self.quote_inflight.discard(pending.mint)
+        if not opened:
+            self._abandon_execution_entry_delay_sweep(
+                pending.mint, entry_ts
+            )
         if not opened and self.pending.get(pending.mint) is pending:
             reason = rejection or "entry_quote_unavailable"
             self.skips[reason] += 1
@@ -1012,8 +1032,14 @@ class StreamMigrateLane(
         """Open a paper position after entry quote approval and emit notifications."""
         if not self.feed_health.healthy:
             self.skips["feed_unhealthy"] += 1
+            self._abandon_execution_entry_delay_sweep(
+                pending.mint, pending.accepted_ts
+            )
             return
         if self.pending.get(pending.mint) is not pending:
+            self._abandon_execution_entry_delay_sweep(
+                pending.mint, pending.accepted_ts
+            )
             return
         del self.pending[pending.mint]
         balance_before = self.balance_sol()
@@ -1092,6 +1118,10 @@ class StreamMigrateLane(
             # reconciled; the fill must be booked or marked unresolved.
             return
         if self.pending.pop(pending.mint, None) is not None:
+            if pending.accepted_ts is not None:
+                self._abandon_execution_entry_delay_sweep(
+                    pending.mint, pending.accepted_ts
+                )
             self.skips["entry_window_expired"] += 1
             self._direct_snapshots.pop(pending.mint, None)
             self._direct_locked_snapshots.pop(pending.mint, None)

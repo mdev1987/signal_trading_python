@@ -330,23 +330,48 @@ a fresh `--run-dir` (the flag cannot be changed on an existing state). It can
 never change primary paper entries, exits, marks, skips, balance, trades,
 quotes or strategy fingerprint.
 
+The sweep clock starts at the **original accepted entry print**, before any
+primary entry quote or position open. Pending sweep records are staged in
+memory and promoted into execution state only if the primary entry actually
+opens; rejected/expired entries abandon their staged sweep work. The schedule
+is therefore independent of how long the primary entry quote or open takes.
+
 Each interval record is stored in the trade row under `entry_delay_sweep`
-with `delay_ms`, `target_ts`, `started_at_ms`, `observed_at_ms`,
+with `delay_ms`, `target_ts`, `request_deadline_ts`, `started_at_ms`,
+`request_started_at_ms`, `request_start_delay_ms`, `request_alignment`,
+`quote_completed_at_ms`, `quote_provider_latency_ms`, `observed_at_ms`,
 `observation_delay_ms`, quote audit, output/threshold, fees, attempts and
 status. Each interval waits for its own target time and makes one separate
 observer quote request (`max_attempts=1`, pinned observer slippage, same
 observer semaphore/deferral/budget as the existing observer); no quote is
 reused between intervals. Intervals run as independent tasks so a higher
-`LANE_EXECUTION_MAX_CONCURRENT_QUOTES` can capture overlapping intervals. A
-target whose time passed during a restart is marked
-`entry_delay_unavailable_after_restart` with no substitute quote; only future
-intervals resume. `summary.json["execution_aware"]["entry_delay_sweep"]`
-reports per-delay observation/status counts, mean output ratio versus primary,
-and estimate counts/sums under `by_delay_ms` (estimates scale the primary/main
-exit quote price by the interval entry output and are labeled estimates).
-The sweep requires `LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE >= 6`; for default
-retry headroom use `>= 5 + 3 * LANE_EXECUTION_MAX_ATTEMPTS` (14 with defaults).
-Budget exhaustion is recorded per interval as `quote_budget_exhausted`.
+`LANE_EXECUTION_MAX_CONCURRENT_QUOTES` can capture overlapping intervals.
+
+An interval is a valid observation only when its outbound HTTP request starts
+within `±50 ms` of `target_ts`. If primary-quote priority or the observer
+queue prevents that (including when an early interval target is blocked by a
+slow primary quote), the interval is **not sent** and is recorded with
+`status = entry_delay_unavailable_start_late` and
+`request_alignment = late` (`not_started` for deferred/queue-timeout paths,
+`missed_after_restart` for downtime misses). Late/misaligned intervals carry
+no quote output, ratio or PnL estimate and do not consume quote budget. Late
+quotes never appear as `status = ok`. A target whose time passed during a
+restart is marked `entry_delay_unavailable_after_restart` with no substitute
+quote; only future intervals resume.
+
+The primary sweep measurement is the entry-quote output ratio versus the
+primary quote (`entry_quote_output_ratio_vs_primary`); per-delay
+`execution_adjusted_pnl_estimate` / `execution_expected_pnl_estimate` are
+explicitly approximate, scaling the primary/main exit quote price by that
+interval's entry output, never a fresh exit quote. Row and model metadata
+record the alignment tolerance, late-exclusion policy, primary measurement
+field and estimate label. `summary.json["execution_aware"]
+["entry_delay_sweep"]` reports per-delay observation/status counts,
+`request_alignment_counts`, `request_start_delay_max_abs_ms`, ratio count/mean
+and estimate counts/sums under `by_delay_ms`. The sweep requires
+`LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE >= 6`; for default retry headroom use
+`>= 5 + 3 * LANE_EXECUTION_MAX_ATTEMPTS` (14 with defaults). Budget
+exhaustion is recorded per interval as `quote_budget_exhausted`.
 
 Useful environment flags (all off/neutral by default in `.env.example`):
 `LANE_EXECUTION_AWARE_PAPER`, `LANE_EXECUTION_ENTRY_DELAY_SWEEP`,
@@ -383,13 +408,44 @@ Every result records the ten requested timestamps
 (`signal_received_ms`, `quote_started_ms`, `quote_completed_ms`,
 `transaction_built_ms`, `sign_completed_ms`, `broadcast_started_ms`,
 `rpc_accepted_ms`, `transaction_processed_ms`, `transaction_confirmed_ms`,
-`actual_fill_ms`) and derived latencies; co-observed stages are noted in
-`stage_notes`. Default `--stage quote` never signs or broadcasts;
-`--stage sign` signs locally only; `--stage broadcast` requires both
-`--approve-live-broadcast` and `LIVE_TRADING_ENABLED=1`, plus
-`--beam-provider-tip-verified` for RPC Fast Beam. Notional is hard-capped by
-`--max-notional-sol` (default 0.04 SOL). Config reprs, results and sanitized
-errors exclude API keys, URLs and private keys.
+`actual_fill_ms`) and derived latencies, plus supplemental `observations`
+(`confirmation_observed_ms`, `provider_reported_fill_ms`,
+`onchain_fill_verified_ms`) and a `fill_verification` block. Co-observed
+stages are noted in `stage_notes`.
+
+- `signal_received_ms` is the original upstream signal event time when passed
+  via `--signal-received-ms` / the `signal_received_ms=` function argument;
+  otherwise the benchmark call time is stamped and explicitly labeled in
+  `signal_received_source` and `stage_notes`.
+- Confirmation observation is separate from actual fill. Confirmation-polled
+  paths stamp `transaction_confirmed_ms` and `confirmation_observed_ms` when
+  `confirmed`/`finalized` is observed. Jupiter `/execute` returns a
+  provider-reported swap result, whose response time is recorded as
+  `provider_reported_fill_ms`, never as on-chain fill.
+- `actual_fill_ms` is stamped only after a separate Solana RPC
+  `getTransaction` check shows the requested mint's post-minus-pre token
+  balance delta for the taker is positive; `observations.onchain_fill_verified_ms`
+  and `fill_verification` record that evidence. If `getTransaction` is
+  unavailable, times out, or shows no requested-mint delta, `actual_fill_ms`
+  stays null (never a confirmation-status timestamp) and `fill_verification`
+  reports the reason.
+- PumpAPI unsigned transactions are decoded and inspected before path
+  comparison: the requested mint and taker fee payer must be present, an
+  optional `--expected-pool` account must be present, and provider-returned
+  mint/pool/input/output metadata must match the request. Mismatches fail the
+  row with a sanitized `pumpapi_local_*_mismatch` error. Jupiter requests use
+  the production exclusions (`excludeRouters=dflow,okx,jupiterz`,
+  `excludeDexes=Pump.fun`).
+- Default `--stage quote` never signs or broadcasts; `--stage sign` signs
+  locally only; `--stage broadcast` requires `--approve-live-broadcast` and
+  `LIVE_TRADING_ENABLED=1` **inside `run_entry_path_benchmark()`** (not only
+  CLI), plus `--beam-provider-tip-verified` for RPC Fast Beam. Notional must
+  be finite, positive and within `max_notional_sol` (default 0.04 SOL) inside
+  the function as well as the CLI.
+- The default Jito Block Engine URL is the Frankfurt regional endpoint
+  `https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles`; override
+  with `JITO_BLOCK_ENGINE_URL` when needed. Config reprs, results and sanitized
+  errors exclude API keys, URLs and private keys.
 
 ```bash
 PYTHONPATH=src .venv/bin/python -m paper_bot.entry_paths \

@@ -17,6 +17,7 @@ import httpx
 
 from paper_bot import entry_paths
 from paper_bot.entry_paths import (
+    DEFAULT_JITO_URL,
     DELIVERY_DIRECT_RPC,
     DELIVERY_JITO_BUNDLE,
     DELIVERY_RPCFAST_BEAM,
@@ -50,6 +51,51 @@ def _base_config(**overrides) -> EntryPathBenchmarkConfig:
 
 def _request_json(request: httpx.Request) -> dict:
     return json.loads(request.content.decode("utf-8"))
+
+
+def _unsigned_transaction_b64(
+    mint: str,
+    taker: str,
+    pool: str | None = None,
+) -> str:
+    """Build a decodable unsigned Solana transaction for PumpAPI mocks."""
+    from solders.hash import Hash
+    from solders.instruction import AccountMeta, Instruction
+    from solders.message import Message
+    from solders.pubkey import Pubkey
+    from solders.signature import Signature
+    from solders.transaction import VersionedTransaction
+
+    payer = Pubkey.from_string(taker)
+    metas = [
+        AccountMeta(payer, True, True),
+        AccountMeta(Pubkey.from_string(mint), False, True),
+    ]
+    if pool:
+        metas.append(AccountMeta(Pubkey.from_string(pool), False, False))
+    instruction = Instruction(Pubkey.new_unique(), b"buy", metas)
+    message = Message.new_with_blockhash(
+        [instruction], payer, Hash.default()
+    )
+    tx = VersionedTransaction.populate(message, [Signature.default()])
+    return base64.b64encode(bytes(tx)).decode("ascii")
+
+
+def _fill_meta(mint: str, taker: str, amount: str = "1000000") -> dict:
+    return {
+        "meta": {
+            "err": None,
+            "preTokenBalances": [],
+            "postTokenBalances": [
+                {
+                    "mint": mint,
+                    "owner": taker,
+                    "uiTokenAmount": {"amount": amount},
+                }
+            ],
+        },
+        "transaction": {"message": {"accountKeys": []}},
+    }
 
 
 class EntryPathBenchmarkTests(unittest.TestCase):
@@ -175,6 +221,7 @@ class EntryPathBenchmarkTests(unittest.TestCase):
         config = _base_config(
             path=JUPITER_ORDER_EXECUTE,
             jupiter_api_key="JUP_SECRET",
+            live_trading_enabled=True,
         )
         async def scenario():
             async with httpx.AsyncClient(
@@ -309,7 +356,14 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 )
                 bts = broadcast_result["timestamps"]
                 for field in ENTRY_TIMESTAMP_FIELDS:
-                    self.assertIsNotNone(bts[field], field)
+                    if field == "actual_fill_ms":
+                        # No RPC URL is configured for the Jupiter path in
+                        # this test, so on-chain fill verification is
+                        # explicitly unavailable rather than conflated with
+                        # the confirmation-status timestamp.
+                        self.assertIsNone(bts[field], field)
+                    else:
+                        self.assertIsNotNone(bts[field], field)
                 self.assertLessEqual(
                     bts["signal_received_ms"], bts["broadcast_started_ms"]
                 )
@@ -324,10 +378,20 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                     bts["transaction_processed_ms"],
                     bts["transaction_confirmed_ms"],
                 )
-                self.assertLessEqual(
-                    bts["transaction_confirmed_ms"], bts["actual_fill_ms"]
+                observations = broadcast_result["observations"]
+                self.assertEqual(
+                    observations["confirmation_observed_ms"],
+                    bts["transaction_confirmed_ms"],
                 )
                 self.assertIsNotNone(
+                    observations["provider_reported_fill_ms"]
+                )
+                self.assertIsNone(observations["onchain_fill_verified_ms"])
+                self.assertEqual(
+                    broadcast_result["fill_verification"]["status"],
+                    "unavailable_missing_rpc_url",
+                )
+                self.assertIsNone(
                     broadcast_result["latencies_ms"]["total_ms"]
                 )
                 self.assertNotIn(
@@ -447,10 +511,17 @@ class EntryPathBenchmarkTests(unittest.TestCase):
     def test_pumpapi_local_transaction_quote_sign_and_direct_rpc_broadcast(
         self,
     ) -> None:
+        from solders.keypair import Keypair
+
+        mint_key = str(Keypair().pubkey())
+        taker_key = str(Keypair().pubkey())
+        pool_key = str(Keypair().pubkey())
+        expected_b64 = _unsigned_transaction_b64(
+            mint_key, taker_key, pool_key
+        )
+        raw_wire = base64.b64decode(expected_b64)
         pump_bodies: list[dict] = []
         rpc_calls: list[tuple[str, list]] = []
-        raw_wire = b"\x80\x81\xff\x00" + bytes(range(64)) + b"RAW_WIRE"
-        expected_b64 = base64.b64encode(raw_wire).decode("ascii")
         status_calls = 0
 
         async def pump_handler(request: httpx.Request) -> httpx.Response:
@@ -464,12 +535,16 @@ class EntryPathBenchmarkTests(unittest.TestCase):
             return "SIGNED_TX"
 
         config = _base_config(
+            mint=mint_key,
+            taker_pubkey=taker_key,
+            expected_pool=pool_key,
             path=PUMPAPI_LOCAL_TRANSACTION,
             pumpapi_url="https://pump.example/api",
             rpc_url="https://rpc.example/?api_key=RPC_SECRET",
             priority_fee_lamports=2000,
             jito_tip_lamports=10000,
             poll_interval_s=0.0,
+            live_trading_enabled=True,
         )
 
         async def scenario():
@@ -485,13 +560,20 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                     quote_result["quote"]["source"], "pumpapi_local"
                 )
                 self.assertIsNone(quote_result["quote"]["out_amount"])
+                inspection = quote_result["quote"]["inspection"]
+                self.assertTrue(inspection["transaction_inspected"])
+                self.assertTrue(inspection["requested_mint_present"])
+                self.assertTrue(inspection["expected_pool_present"])
+                self.assertEqual(
+                    inspection["expected_pool"], pool_key
+                )
                 self.assertEqual(len(pump_bodies), 1)
                 body = pump_bodies[0]
                 self.assertNotIn("privateKey", body)
                 self.assertNotIn("apiKey", body)
-                self.assertEqual(body["publicKey"], "TAKER")
+                self.assertEqual(body["publicKey"], taker_key)
                 self.assertEqual(body["action"], "buy")
-                self.assertEqual(body["mint"], "MINT")
+                self.assertEqual(body["mint"], mint_key)
                 self.assertEqual(body["amount"], 0.04)
                 self.assertTrue(body["denominatedInQuote"])
                 self.assertEqual(body["slippage"], 0.5)
@@ -522,7 +604,15 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 nonlocal status_calls
                 if request.url.host == "pump.example":
                     return httpx.Response(
-                        200, json={"transaction": "UNSIGNED_TX"}
+                        200,
+                        json={
+                            "transaction": expected_b64,
+                            "requestId": "REQ-P",
+                            "inAmount": "40000000",
+                            "outAmount": "120000000",
+                            "pool": pool_key,
+                            "mint": mint_key,
+                        },
                     )
                 self.assertEqual(request.url.host, "rpc.example")
                 payload = _request_json(request)
@@ -553,6 +643,15 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                             },
                         },
                     )
+                if payload["method"] == "getTransaction":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": _fill_meta(mint_key, taker_key),
+                        },
+                    )
                 raise AssertionError(f"unexpected method {payload['method']}")
 
             async with httpx.AsyncClient(
@@ -575,6 +674,7 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                     "sendTransaction",
                     "getSignatureStatuses",
                     "getSignatureStatuses",
+                    "getTransaction",
                 ],
             )
             self.assertEqual(rpc_calls[0][1][0], "SIGNED_TX")
@@ -590,9 +690,28 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 rpc_calls[1][1],
                 [["RPC_SIG"], {"searchTransactionHistory": True}],
             )
+            self.assertEqual(rpc_calls[3][1][0], "RPC_SIG")
+            self.assertEqual(
+                broadcast_result["fill_verification"]["status"], "verified"
+            )
+            self.assertTrue(
+                broadcast_result["fill_verification"]["verified"]
+            )
             bts = broadcast_result["timestamps"]
             for field in ENTRY_TIMESTAMP_FIELDS:
                 self.assertIsNotNone(bts[field], field)
+            observations = broadcast_result["observations"]
+            self.assertEqual(
+                observations["confirmation_observed_ms"],
+                bts["transaction_confirmed_ms"],
+            )
+            self.assertEqual(
+                observations["onchain_fill_verified_ms"],
+                bts["actual_fill_ms"],
+            )
+            self.assertGreaterEqual(
+                bts["actual_fill_ms"], bts["transaction_confirmed_ms"]
+            )
             self.assertLessEqual(
                 bts["signal_received_ms"], bts["quote_started_ms"]
             )
@@ -618,9 +737,6 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 bts["transaction_processed_ms"],
                 bts["transaction_confirmed_ms"],
             )
-            self.assertLessEqual(
-                bts["transaction_confirmed_ms"], bts["actual_fill_ms"]
-            )
             self.assertIsNotNone(broadcast_result["latencies_ms"]["total_ms"])
             self.assertNotIn(
                 "RPC_SECRET",
@@ -630,6 +746,11 @@ class EntryPathBenchmarkTests(unittest.TestCase):
         asyncio.run(scenario())
 
     def test_jito_and_beam_delivery_paths_and_beam_tip_guard(self) -> None:
+        from solders.keypair import Keypair
+
+        mint_key = str(Keypair().pubkey())
+        taker_key = str(Keypair().pubkey())
+        unsigned_b64 = _unsigned_transaction_b64(mint_key, taker_key)
         jito_requests: list[tuple[httpx.Request, dict]] = []
         beam_requests: list[tuple[httpx.Request, dict]] = []
         rpc_status_methods: list[str] = []
@@ -637,7 +758,7 @@ class EntryPathBenchmarkTests(unittest.TestCase):
         async def test_handler(request: httpx.Request) -> httpx.Response:
             if request.url.host == "pump.example":
                 return httpx.Response(
-                    200, json={"transaction": "UNSIGNED_TX"}
+                    200, json={"transaction": unsigned_b64}
                 )
             if request.url.host == "jito.example":
                 body = _request_json(request)
@@ -664,18 +785,30 @@ class EntryPathBenchmarkTests(unittest.TestCase):
             if request.url.host == "rpc.example":
                 payload = _request_json(request)
                 rpc_status_methods.append(payload["method"])
-                self.assertEqual(payload["method"], "getSignatureStatuses")
-                return httpx.Response(
-                    200,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "result": {
-                            "value": [
-                                {"confirmationStatus": "confirmed"}
-                            ]
+                if payload["method"] == "getSignatureStatuses":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "value": [
+                                    {"confirmationStatus": "confirmed"}
+                                ]
+                            },
                         },
-                    },
+                    )
+                if payload["method"] == "getTransaction":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": _fill_meta(mint_key, taker_key),
+                        },
+                    )
+                raise AssertionError(
+                    f"unexpected method {payload['method']}"
                 )
             raise AssertionError(f"unexpected host {request.url.host}")
 
@@ -684,6 +817,8 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 transport=httpx.MockTransport(test_handler)
             ) as client:
                 jito_config = _base_config(
+                    mint=mint_key,
+                    taker_pubkey=taker_key,
                     path=LOCAL_SIGNING_JITO_RPCFAST_BEAM,
                     delivery=DELIVERY_JITO_BUNDLE,
                     pumpapi_url="https://pump.example/api",
@@ -691,6 +826,7 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                     jito_url="https://jito.example/api/v1/bundles",
                     jito_uuid="JITO_UUID_SECRET",
                     poll_interval_s=0.0,
+                    live_trading_enabled=True,
                 )
                 with mock.patch(
                     "paper_bot.entry_paths.transaction_signature",
@@ -729,6 +865,8 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 )
 
                 beam_config = _base_config(
+                    mint=mint_key,
+                    taker_pubkey=taker_key,
                     path=LOCAL_SIGNING_JITO_RPCFAST_BEAM,
                     delivery=DELIVERY_RPCFAST_BEAM,
                     pumpapi_url="https://pump.example/api",
@@ -739,6 +877,7 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                     beam_mode="fastest",
                     beam_provider_tip_verified=True,
                     poll_interval_s=0.0,
+                    live_trading_enabled=True,
                 )
                 with mock.patch(
                     "paper_bot.entry_paths.transaction_signature",
@@ -773,7 +912,12 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     rpc_status_methods,
-                    ["getSignatureStatuses", "getSignatureStatuses"],
+                    [
+                        "getSignatureStatuses",
+                        "getTransaction",
+                        "getSignatureStatuses",
+                        "getTransaction",
+                    ],
                 )
                 for field in ENTRY_TIMESTAMP_FIELDS:
                     self.assertIsNotNone(
@@ -785,12 +929,15 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 self.assertNotIn("RPC_SECRET", rendered)
 
                 unverified = _base_config(
+                    mint=mint_key,
+                    taker_pubkey=taker_key,
                     path=LOCAL_SIGNING_JITO_RPCFAST_BEAM,
                     delivery=DELIVERY_RPCFAST_BEAM,
                     pumpapi_url="https://pump.example/api",
                     rpc_url="https://rpc.example/?api_key=RPC_SECRET",
                     beam_url="https://beam.example/?api_key=BEAM_URL_SECRET",
                     beam_provider_tip_verified=False,
+                    live_trading_enabled=True,
                 )
                 quote_only = await run_entry_path_benchmark(
                     unverified,
@@ -841,6 +988,10 @@ class EntryPathBenchmarkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _base_config(poll_interval_s=-0.1)
         with self.assertRaises(ValueError):
+            _base_config(max_notional_sol=0)
+        with self.assertRaises(ValueError):
+            _base_config(max_notional_sol=float("inf"))
+        with self.assertRaises(ValueError):
             _base_config(
                 path=PUMPAPI_LOCAL_TRANSACTION, pumpapi_url=" "
             )
@@ -859,9 +1010,15 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 beam_url="",
             )
         self.assertEqual(_base_config().delivery, DELIVERY_DIRECT_RPC)
+        self.assertEqual(_base_config().jito_url, DEFAULT_JITO_URL)
+        self.assertEqual(
+            DEFAULT_JITO_URL,
+            "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles",
+        )
         local_direct = _base_config(
             path=PUMPAPI_LOCAL_TRANSACTION,
             pumpapi_url="https://pump.example",
+            live_trading_enabled=True,
         )
         with self.assertRaises(EntryBenchmarkError) as raised:
             asyncio.run(
@@ -873,6 +1030,263 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 )
             )
         self.assertEqual(raised.exception.reason, "broadcast_requires_rpc_url")
+
+    def test_function_level_broadcast_gate_notional_cap_and_signal_time(
+        self,
+    ) -> None:
+        base = _base_config()
+        with self.assertRaises(EntryBenchmarkError) as raised:
+            asyncio.run(
+                run_entry_path_benchmark(
+                    base,
+                    stage=STAGE_BROADCAST,
+                    approve_broadcast=True,
+                    signer=lambda value: value,
+                )
+            )
+        self.assertEqual(
+            raised.exception.reason, "live_trading_not_enabled"
+        )
+        over_cap = _base_config(notional_sol=0.05)
+        with self.assertRaises(EntryBenchmarkError) as raised:
+            asyncio.run(run_entry_path_benchmark(over_cap))
+        self.assertEqual(
+            raised.exception.reason, "notional_exceeds_hard_cap"
+        )
+        tight_cap = _base_config(notional_sol=0.04, max_notional_sol=0.03)
+        with self.assertRaises(EntryBenchmarkError) as raised:
+            asyncio.run(run_entry_path_benchmark(tight_cap))
+        self.assertEqual(
+            raised.exception.reason, "notional_exceeds_hard_cap"
+        )
+        with self.assertRaises(ValueError):
+            asyncio.run(
+                run_entry_path_benchmark(
+                    _base_config(), signal_received_ms=0
+                )
+            )
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "transaction": "UNSIGNED_TX",
+                    "inAmount": "40000000",
+                    "outAmount": "120000000",
+                },
+            )
+
+        async def scenario():
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                result = await run_entry_path_benchmark(
+                    _base_config(),
+                    stage=STAGE_QUOTE,
+                    client=client,
+                    signal_received_ms=1_700_000_000_123,
+                )
+            return result
+
+        result = asyncio.run(scenario())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(
+            result["timestamps"]["signal_received_ms"],
+            1_700_000_000_123,
+        )
+        self.assertEqual(
+            result["signal_received_source"],
+            "caller_supplied_signal_event",
+        )
+        self.assertIn(
+            "signal_received_ms_supplied_by_caller",
+            result["stage_notes"],
+        )
+
+    def test_pumpapi_transaction_inspection_rejects_mismatches(self) -> None:
+        from solders.keypair import Keypair
+
+        mint_key = str(Keypair().pubkey())
+        taker_key = str(Keypair().pubkey())
+        other_key = str(Keypair().pubkey())
+        pool_key = str(Keypair().pubkey())
+        valid_b64 = _unsigned_transaction_b64(
+            mint_key, taker_key, pool_key
+        )
+        wrong_mint_b64 = _unsigned_transaction_b64(
+            other_key, taker_key, pool_key
+        )
+        wrong_taker_b64 = _unsigned_transaction_b64(
+            mint_key, other_key, pool_key
+        )
+
+        async def run_quote(
+            transaction_b64: str,
+            *,
+            expected_pool: str = "",
+            response_extra: dict | None = None,
+        ) -> dict:
+            payload = {"transaction": transaction_b64}
+            if response_extra:
+                payload.update(response_extra)
+
+            async def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, json=payload)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                return await run_entry_path_benchmark(
+                    _base_config(
+                        mint=mint_key,
+                        taker_pubkey=taker_key,
+                        expected_pool=expected_pool,
+                        path=PUMPAPI_LOCAL_TRANSACTION,
+                        pumpapi_url="https://pump.example/api",
+                    ),
+                    stage=STAGE_QUOTE,
+                    client=client,
+                )
+
+        wrong_mint = asyncio.run(run_quote(wrong_mint_b64))
+        self.assertEqual(wrong_mint["status"], "error")
+        self.assertEqual(
+            wrong_mint["error"], "pumpapi_local_mint_mismatch"
+        )
+        wrong_taker = asyncio.run(run_quote(wrong_taker_b64))
+        self.assertEqual(
+            wrong_taker["error"], "pumpapi_local_taker_mismatch"
+        )
+        wrong_pool = asyncio.run(
+            run_quote(valid_b64, expected_pool=other_key)
+        )
+        self.assertEqual(
+            wrong_pool["error"], "pumpapi_local_pool_mismatch"
+        )
+        wrong_input = asyncio.run(
+            run_quote(
+                valid_b64,
+                expected_pool=pool_key,
+                response_extra={"inAmount": "41000000"},
+            )
+        )
+        self.assertEqual(
+            wrong_input["error"], "pumpapi_local_input_amount_mismatch"
+        )
+        wrong_response_mint = asyncio.run(
+            run_quote(
+                valid_b64,
+                response_extra={"mint": other_key},
+            )
+        )
+        self.assertEqual(
+            wrong_response_mint["error"],
+            "pumpapi_local_response_mint_mismatch",
+        )
+        valid = asyncio.run(
+            run_quote(
+                valid_b64,
+                expected_pool=pool_key,
+                response_extra={
+                    "inAmount": "40000000",
+                    "outAmount": "120000000",
+                    "pool": pool_key,
+                    "requestId": "REQ-1",
+                },
+            )
+        )
+        self.assertEqual(valid["status"], "ok")
+        inspection = valid["quote"]["inspection"]
+        self.assertTrue(inspection["transaction_inspected"])
+        self.assertEqual(inspection["requested_in_amount"], 40_000_000)
+        self.assertTrue(inspection["input_amount_verified"])
+        self.assertEqual(inspection["reported_out_amount"], 120_000_000)
+        self.assertEqual(valid["quote"]["request_pool"], pool_key)
+        self.assertEqual(valid["quote"]["request_id"], "REQ-1")
+
+    def test_missing_onchain_token_delta_does_not_set_actual_fill(
+        self,
+    ) -> None:
+        from solders.keypair import Keypair
+
+        mint_key = str(Keypair().pubkey())
+        taker_key = str(Keypair().pubkey())
+        unsigned_b64 = _unsigned_transaction_b64(mint_key, taker_key)
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "pump.example":
+                return httpx.Response(
+                    200, json={"transaction": unsigned_b64}
+                )
+            payload = _request_json(request)
+            if payload["method"] == "sendTransaction":
+                return httpx.Response(
+                    200,
+                    json={"jsonrpc": "2.0", "id": 1, "result": "RPC_SIG"},
+                )
+            if payload["method"] == "getSignatureStatuses":
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "value": [
+                                {"confirmationStatus": "confirmed"}
+                            ]
+                        },
+                    },
+                )
+            if payload["method"] == "getTransaction":
+                # Confirmed transaction with no delta for the requested mint.
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "meta": {
+                                "err": None,
+                                "preTokenBalances": [],
+                                "postTokenBalances": [],
+                            }
+                        },
+                    },
+                )
+            raise AssertionError(f"unexpected method {payload['method']}")
+
+        async def scenario():
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                return await run_entry_path_benchmark(
+                    _base_config(
+                        mint=mint_key,
+                        taker_pubkey=taker_key,
+                        path=PUMPAPI_LOCAL_TRANSACTION,
+                        pumpapi_url="https://pump.example/api",
+                        rpc_url="https://rpc.example",
+                        poll_interval_s=0.0,
+                        live_trading_enabled=True,
+                    ),
+                    stage=STAGE_BROADCAST,
+                    approve_broadcast=True,
+                    signer=lambda value: "SIGNED_TX",
+                    client=client,
+                )
+
+        result = asyncio.run(scenario())
+        self.assertEqual(result["status"], "ok")
+        self.assertIsNone(result["timestamps"]["actual_fill_ms"])
+        self.assertIsNotNone(
+            result["timestamps"]["transaction_confirmed_ms"]
+        )
+        self.assertEqual(
+            result["fill_verification"]["status"], "not_verified"
+        )
+        self.assertFalse(result["fill_verification"]["verified"])
+        self.assertIsNone(result["observations"]["onchain_fill_verified_ms"])
+        self.assertIsNone(result["latencies_ms"]["total_ms"])
 
     def test_compare_results_and_config_repr_redaction(self) -> None:
         secret_config = _base_config(
@@ -1079,6 +1493,8 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                         "0.04",
                         "--path",
                         JUPITER_ORDER_EXECUTE,
+                        "--signal-received-ms",
+                        "1700000000123",
                         "--output",
                         str(output_file),
                     ]
@@ -1100,9 +1516,13 @@ class EntryPathBenchmarkTests(unittest.TestCase):
             self.assertEqual(
                 built_config.beam_api_key, "BEAM_HIDDEN_SECRET"
             )
+            self.assertEqual(built_config.jito_url, DEFAULT_JITO_URL)
+            self.assertEqual(built_config.max_notional_sol, 0.04)
+            self.assertFalse(built_config.live_trading_enabled)
             self.assertEqual(captured["stage"], STAGE_QUOTE)
             self.assertFalse(captured["approve_broadcast"])
             self.assertIsNone(captured["signer"])
+            self.assertEqual(captured["signal_received_ms"], 1700000000123)
             rendered = stdout_buffer.getvalue()
             self.assertNotIn("JUP_HIDDEN_SECRET", rendered)
             self.assertNotIn("RPC_HIDDEN_SECRET", rendered)

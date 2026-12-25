@@ -1,0 +1,50 @@
+version = 1
+
+# Corrected paper-only entry-delay sensitivity sweep for the frozen
+# v8-printcap10 lane.
+#
+# Fresh run directory only. It never reuses, edits or pools the experimental
+# dataset in output/paper/stream_migrate_entry_delay_sweep_20261225 or the
+# baseline 100-trade dataset in
+# output/paper/stream_migrate_execution_aware_20261224_defer_fixed.
+#
+# Strategy parameters (entry/exit rules, marks, skips) are unchanged. Only
+# observer settings differ from the baseline paper run:
+#   --execution-entry-delay-sweep             (five distinct actual quotes at
+#                                              100/250/500/750/1000 ms from the
+#                                              original accepted print)
+#   --execution-max-concurrent-quotes 6       (primary observer + five intervals)
+#   --execution-quote-budget-per-trade 14     (5 + 3 * max_attempts headroom)
+#
+# Corrected timing contract:
+#   * sweep clocks are anchored at the accepted first print, before primary
+#     quote/open completion;
+#   * each interval records request-start alignment fields and is sent only if
+#     its request starts within +/-50 ms of target_ts; late intervals are
+#     marked entry_delay_unavailable_start_late and excluded from ratios and
+#     estimates;
+#   * entry-quote output ratios versus primary are the primary sweep
+#     measurement; per-delay PnL is explicitly an approximate estimate.
+#
+# LIVE_TRADING_ENABLED=0 is supplied below and there is no --mode live or
+# --execute flag. Keep all live apps stopped while this paper lane runs: only
+# one process may share the PumpAPI websocket and Jupiter quote account on
+# this host.
+
+[[apps]]
+name = "stream-migrate-entry-delay-sweep-aligned-paper"
+command = "env PYTHONPATH=/home/mdev/Programming/signals_trading_v8_printcap10_standalone/src /home/mdev/Programming/signals_trading_v8_printcap10_standalone/.venv/bin/python /home/mdev/Programming/signals_trading_v8_printcap10_standalone/src/stream_migrate_lane.py --execution-aware-paper --execution-entry-delay-sweep --quote-checks --entry-quote-required --execution-latency-seed 0 --execution-priority-fee-lamports 2000 --execution-jito-tip-lamports 10000 --execution-failure-probability 0 --execution-max-attempts 3 --execution-retry-delay-ms 500 --execution-slippage-bps 0 --execution-max-concurrent-quotes 6 --execution-quote-budget-per-trade 14 --execution-max-primary-defer-ms 2000 --execution-observer-queue-timeout-s 0 --run-dir /home/mdev/Programming/signals_trading_v8_printcap10_standalone/output/paper/stream_migrate_entry_delay_sweep_aligned_20261225"
+cwd = "/home/mdev/Programming/signals_trading_v8_printcap10_standalone"
+restart_policy = "always"
+max_restarts = 100
+crash_restart_limit = 5
+restart_delay_secs = 10
+stop_signal = "SIGTERM"
+stop_timeout_secs = 45
+unified_logs = true
+
+[apps.env]
+PATH = "/home/mdev/.local/bin:/usr/local/bin:/usr/bin:/bin"
+HOME = "/home/mdev"
+PYTHONUNBUFFERED = "1"
+LIVE_TRADING_ENABLED = "0"

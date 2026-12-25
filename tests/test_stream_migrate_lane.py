@@ -8075,6 +8075,183 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                     item["entry_quote_output_ratio_vs_primary"],
                 )
 
+    def test_entry_delay_sweep_starts_at_accepted_print_and_marks_late(
+        self,
+    ) -> None:
+        from stream_lane.execution_aware import (
+            ENTRY_DELAY_SWEEP_ALIGNMENT_LATE,
+            ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME,
+            ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+            ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_quotes = self._sweep_quotes()
+
+            class SlowPrimaryQuotes:
+                def __getattr__(self, name):
+                    return getattr(base_quotes, name)
+
+                async def entry_quote(
+                    self, mint, notional_sol, reference_price_sol, **kwargs
+                ):
+                    if kwargs.get("max_attempts") != 1:
+                        # A slow primary quote holds primary priority long
+                        # past the 100/250/500 ms sweep targets.
+                        await asyncio.sleep(0.75)
+                    return await base_quotes.entry_quote(
+                        mint, notional_sol, reference_price_sol, **kwargs
+                    )
+
+            async def scenario():
+                lane = StreamMigrateLane(
+                    self._config(
+                        tmp,
+                        execution_entry_delay_sweep=True,
+                        execution_quote_budget_per_trade=14,
+                        execution_max_concurrent_quotes=6,
+                        execution_max_primary_defer_ms=5_000,
+                        quote_timeout_s=2.0,
+                    ),
+                    {},
+                )
+                lane.quotes = SlowPrimaryQuotes()
+                base = int(time.time() * 1000)
+                with self._zero_latency():
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    deadline = time.monotonic() + 3.0
+                    while "MINT" not in lane.positions:
+                        self.assertLess(time.monotonic(), deadline)
+                        await asyncio.sleep(0.01)
+                    await self._drain(lane)
+                    lane.handle_raw(
+                        json.dumps(
+                            buy(base + 30_000, 2e-6, notional=0.1)
+                        )
+                    )
+                    lane.close_due(base + 60_100)
+                    await self._drain(lane)
+                row = json.loads(
+                    (Path(tmp) / "execution.jsonl")
+                    .read_text(encoding="utf-8")
+                    .strip()
+                )
+                return lane, row
+
+            lane, row = asyncio.run(scenario())
+            sweeps = {
+                int(item["delay_ms"]): item
+                for item in row["entry_delay_sweep"]
+            }
+            for delay in (100, 250, 500):
+                item = sweeps[delay]
+                self.assertEqual(
+                    item["status"],
+                    ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE,
+                    delay,
+                )
+                self.assertEqual(
+                    item["request_alignment"],
+                    ENTRY_DELAY_SWEEP_ALIGNMENT_LATE,
+                )
+                self.assertIsNone(item["request_started_at_ms"])
+                self.assertIsNone(item["entry_quote_out_amount"])
+                self.assertIsNone(
+                    item["entry_quote_output_ratio_vs_primary"]
+                )
+                self.assertIsNone(
+                    item["execution_adjusted_pnl_estimate"]
+                )
+                self.assertIsNone(
+                    item["execution_expected_pnl_estimate"]
+                )
+                self.assertIsNone(item["entry_quote"])
+            for delay in (750, 1_000):
+                item = sweeps[delay]
+                self.assertEqual(item["status"], "ok", delay)
+                self.assertEqual(
+                    item["request_alignment"],
+                    ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME,
+                )
+                self.assertIsNotNone(item["request_started_at_ms"])
+                self.assertIsNotNone(item["quote_completed_at_ms"])
+                self.assertEqual(item["quote_provider_latency_ms"], 25.0)
+                self.assertEqual(
+                    item["request_start_delay_ms"],
+                    item["request_started_at_ms"] - item["target_ts"],
+                )
+                self.assertLessEqual(
+                    abs(item["request_start_delay_ms"]),
+                    ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+                )
+                self.assertIsNotNone(
+                    item["entry_quote_output_ratio_vs_primary"]
+                )
+                self.assertIsNotNone(
+                    item["execution_adjusted_pnl_estimate"]
+                )
+                self.assertEqual(
+                    item["attempts"][0]["request_started_at_ms"],
+                    item["request_started_at_ms"],
+                )
+            model = row["model"]
+            self.assertEqual(
+                model["entry_delay_sweep_start_alignment_tolerance_ms"],
+                ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+            )
+            self.assertEqual(
+                model["entry_delay_sweep_late_policy"],
+                "mark_unavailable_exclude_from_ratios_and_estimates",
+            )
+            summary = lane.execution_summary()["entry_delay_sweep"]
+            self.assertEqual(
+                summary["request_start_alignment_tolerance_ms"],
+                ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+            )
+            self.assertTrue(summary["pnl_estimates_are_approximate"])
+            for delay in (100, 250, 500):
+                bucket = summary["by_delay_ms"][str(delay)]
+                self.assertEqual(
+                    bucket["statuses"],
+                    {
+                        ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE: 1,
+                    },
+                )
+                self.assertEqual(
+                    bucket["request_alignment_counts"],
+                    {ENTRY_DELAY_SWEEP_ALIGNMENT_LATE: 1},
+                )
+                self.assertEqual(
+                    bucket["execution_adjusted_estimate_count"], 0
+                )
+                self.assertIsNone(
+                    bucket["entry_quote_output_ratio_vs_primary_mean"]
+                )
+            for delay in (750, 1_000):
+                bucket = summary["by_delay_ms"][str(delay)]
+                self.assertEqual(bucket["statuses"], {"ok": 1})
+                self.assertEqual(
+                    bucket["request_alignment_counts"],
+                    {ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME: 1},
+                )
+                self.assertEqual(
+                    bucket["execution_adjusted_estimate_count"], 1
+                )
+                self.assertIsNotNone(
+                    bucket["request_start_delay_max_abs_ms"]
+                )
+                self.assertLessEqual(
+                    bucket["request_start_delay_max_abs_ms"],
+                    ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+                )
+                self.assertEqual(
+                    bucket["execution_adjusted_pnl_estimate_basis"],
+                    "exit_quote_price_scaled_by_entry_quote_output",
+                )
+
     def test_entry_delay_sweep_default_off_fingerprint_and_primary_unchanged(
         self,
     ) -> None:

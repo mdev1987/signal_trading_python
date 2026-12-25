@@ -95,11 +95,29 @@ ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART = (
     "entry_observation_unavailable_after_restart"
 )
 # Optional entry-delay sensitivity sweep. Each interval is a distinct actual
-# Jupiter buy quote scheduled from the paper entry timestamp, never a reused
-# quote from another delay. Off unless LANE_EXECUTION_ENTRY_DELAY_SWEEP=1.
+# Jupiter buy quote scheduled from the original paper entry event timestamp,
+# never a reused quote from another delay or a schedule started only after
+# the primary quote/open. Off unless
+# LANE_EXECUTION_ENTRY_DELAY_SWEEP=1.
 ENTRY_DELAY_SWEEP_MS: tuple[int, ...] = (100, 250, 500, 750, 1_000)
 ENTRY_DELAY_SWEEP_UNAVAILABLE_AFTER_RESTART = (
     "entry_delay_unavailable_after_restart"
+)
+# A sweep interval is only a valid observation at its requested delay when its
+# actual outbound HTTP request starts close to target_ts. If the request cannot
+# start within this tolerance it is not sent; the interval is recorded as
+# late/unavailable and excluded from ratio and latency estimates.
+ENTRY_DELAY_SWEEP_MAX_START_LATE_MS = 50
+ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE = (
+    "entry_delay_unavailable_start_late"
+)
+ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME = "on_time"
+ENTRY_DELAY_SWEEP_ALIGNMENT_LATE = "late"
+ENTRY_DELAY_SWEEP_ALIGNMENT_EARLY = "early"
+ENTRY_DELAY_SWEEP_ALIGNMENT_NOT_STARTED = "not_started"
+ENTRY_DELAY_SWEEP_ALIGNMENT_MISSED_RESTART = "missed_after_restart"
+ENTRY_DELAY_SWEEP_ESTIMATE_BASIS = (
+    "exit_quote_price_scaled_by_entry_quote_output"
 )
 EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART = (
     "exit_observation_unavailable_after_restart"
@@ -132,6 +150,14 @@ class ExecutionQuoteDeferred(RuntimeError):
         """Store the stable deferred reason."""
         super().__init__(reason)
         self.reason = reason
+
+
+class ExecutionQuoteStartLate(RuntimeError):
+    """Raised when a time-aligned sweep request cannot start on time."""
+
+    def __init__(self, deadline_ts: int) -> None:
+        super().__init__("entry_delay_request_start_late")
+        self.deadline_ts = int(deadline_ts)
 
 
 def _digest_u64(
@@ -349,6 +375,11 @@ class ExecutionAwareMixin:
         self._execution_entries: dict[str, dict[str, Any]] = {}
         self._execution_pending: dict[str, dict[str, Any]] = {}
         self._execution_entry_tasks: dict[str, asyncio.Task[None]] = {}
+        self._execution_delay_sweep_tasks: dict[str, asyncio.Task[None]] = {}
+        # Full sweep records live here from accepted-print scheduling until
+        # the primary entry actually opens. They never touch primary state or
+        # trade rows unless that entry opens and is promoted at _open.
+        self._execution_delay_sweep_staging: dict[str, dict[str, Any]] = {}
         self._execution_close_tasks: dict[str, asyncio.Task[None]] = {}
         # Observer-only quote traffic isolation. The primary paper/live quote
         # paths are never routed through this semaphore or budget.
@@ -413,13 +444,24 @@ class ExecutionAwareMixin:
         self._execution_quote_requests[key] = used + 1
         return True
 
+    def _refund_execution_quote_budget(self, key: str) -> None:
+        """Return one budget unit when a late request is never sent."""
+        key = str(key)
+        used = self._execution_quote_budget_used(key)
+        if used > 0:
+            self._execution_quote_requests[key] = used - 1
+
     def _execution_primary_quote_busy(self) -> bool:
         """True while the primary entry/round-trip/exit quote path is active."""
         busy = getattr(self, "_primary_quote_busy", None)
         return bool(busy()) if callable(busy) else False
 
     async def _acquire_execution_quote_slot(
-        self, key: str, phase: str
+        self,
+        key: str,
+        phase: str,
+        *,
+        start_deadline_ts: int | None = None,
     ) -> None:
         """Acquire observer concurrency/budget, yielding to primary quotes.
 
@@ -430,11 +472,23 @@ class ExecutionAwareMixin:
         default) so a queued request is not cut off merely because the
         primary-defer interval elapsed.
 
+        When ``start_deadline_ts`` is supplied (time-aligned sweep intervals),
+        waiting past the alignment deadline raises
+        :class:`ExecutionQuoteStartLate` without consuming quote budget or
+        starting an HTTP request.
+
         Raises :class:`ExecutionQuoteDeferred` without consuming budget when
         the observer must yield or its request budget is exhausted.
         """
         if not self._execution_quote_budget_available(key):
             raise ExecutionQuoteDeferred(EXECUTION_QUOTE_BUDGET_EXHAUSTED)
+
+        def _past_deadline() -> bool:
+            return (
+                start_deadline_ts is not None
+                and int(time.time() * 1000) > int(start_deadline_ts)
+            )
+
         defer_s = max(
             0, int(self.config.execution_max_primary_defer_ms)
         ) / 1000.0
@@ -447,21 +501,44 @@ class ExecutionAwareMixin:
         # semaphore is acquired.
         primary_defer_started: float | None = None
         while True:
+            if _past_deadline():
+                raise ExecutionQuoteStartLate(int(start_deadline_ts))
             while self._execution_primary_quote_busy():
+                if _past_deadline():
+                    raise ExecutionQuoteStartLate(int(start_deadline_ts))
                 if primary_defer_started is None:
                     primary_defer_started = time.monotonic()
                 if time.monotonic() - primary_defer_started >= defer_s:
                     raise ExecutionQuoteDeferred(EXECUTION_QUOTE_DEFERRED)
                 await asyncio.sleep(0.005)
             primary_defer_started = None
+            if _past_deadline():
+                raise ExecutionQuoteStartLate(int(start_deadline_ts))
+            wait_timeout = queue_timeout_s
+            if start_deadline_ts is not None:
+                remaining_s = max(
+                    0.0,
+                    (int(start_deadline_ts) - int(time.time() * 1000))
+                    / 1000.0,
+                )
+                if remaining_s <= 0:
+                    raise ExecutionQuoteStartLate(int(start_deadline_ts))
+                wait_timeout = min(queue_timeout_s, remaining_s)
             try:
                 await asyncio.wait_for(
-                    semaphore.acquire(), timeout=queue_timeout_s
+                    semaphore.acquire(), timeout=wait_timeout
                 )
             except asyncio.TimeoutError as exc:
+                if _past_deadline():
+                    raise ExecutionQuoteStartLate(
+                        int(start_deadline_ts)
+                    ) from exc
                 raise ExecutionQuoteDeferred(
                     EXECUTION_QUOTE_CONCURRENCY_TIMEOUT
                 ) from exc
+            if _past_deadline():
+                semaphore.release()
+                raise ExecutionQuoteStartLate(int(start_deadline_ts))
             if self._execution_primary_quote_busy():
                 semaphore.release()
                 continue
@@ -511,15 +588,36 @@ class ExecutionAwareMixin:
         phase: str,
         factory: Any,
         timeout_s: float,
+        start_deadline_ts: int | None = None,
+        on_request_start: Any | None = None,
     ) -> tuple[Any, float]:
         """Run one actual observer quote request inside the isolated budget.
 
         Returns ``(result, queue_wait_ms)`` so observer-queue waiting is
-        measured separately from the Jupiter request latency.
+        measured separately from the Jupiter request latency. When
+        ``start_deadline_ts`` is given, a request that cannot begin by that
+        time is not issued and raises :class:`ExecutionQuoteStartLate`.
+        ``on_request_start`` receives the epoch-ms wall timestamp immediately
+        before the provider request is invoked.
         """
         started_wait = time.monotonic()
-        await self._acquire_execution_quote_slot(key, phase)
+        await self._acquire_execution_quote_slot(
+            key, phase, start_deadline_ts=start_deadline_ts
+        )
         queue_wait_ms = round((time.monotonic() - started_wait) * 1000, 1)
+        request_started_at_ms = int(time.time() * 1000)
+        if (
+            start_deadline_ts is not None
+            and request_started_at_ms > int(start_deadline_ts)
+        ):
+            # The slot is held but no HTTP request is issued: refund the
+            # budget unit so a late interval is non-contributing and does not
+            # consume another interval's quote budget.
+            self._refund_execution_quote_budget(key)
+            self._release_execution_quote_slot()
+            raise ExecutionQuoteStartLate(int(start_deadline_ts))
+        if callable(on_request_start):
+            on_request_start(request_started_at_ms)
         try:
             result = await asyncio.wait_for(factory(), timeout=timeout_s)
         finally:
@@ -591,27 +689,43 @@ class ExecutionAwareMixin:
         )
 
     @staticmethod
-    def _entry_delay_sweep_records(entry_ts: int) -> list[dict[str, Any]]:
+    def _new_entry_delay_sweep_item(
+        entry_ts: int, delay_ms: int
+    ) -> dict[str, Any]:
+        """Build one fresh pending interval row with alignment fields."""
+        target_ts = int(entry_ts) + int(delay_ms)
+        return {
+            "delay_ms": int(delay_ms),
+            "target_ts": target_ts,
+            "request_deadline_ts": target_ts
+            + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+            "status": "pending",
+            "started_at_ms": None,
+            "request_started_at_ms": None,
+            "request_start_delay_ms": None,
+            "request_alignment": None,
+            "quote_completed_at_ms": None,
+            "quote_provider_latency_ms": None,
+            "observed_at_ms": None,
+            "observation_delay_ms": None,
+            "entry_quote": None,
+            "entry_quote_out_amount": None,
+            "exec_out_amount": None,
+            "effective_slippage_bps": None,
+            "entry_fee_components": None,
+            "entry_fee_sol": 0.0,
+            "attempts": [],
+            "error": None,
+            "updated_at": int(time.time() * 1000),
+        }
+
+    @classmethod
+    def _entry_delay_sweep_records(
+        cls, entry_ts: int
+    ) -> list[dict[str, Any]]:
         """Build fresh pending per-interval records for one entry sweep."""
-        entry_ts = int(entry_ts)
         return [
-            {
-                "delay_ms": int(delay_ms),
-                "target_ts": entry_ts + int(delay_ms),
-                "status": "pending",
-                "started_at_ms": None,
-                "observed_at_ms": None,
-                "observation_delay_ms": None,
-                "entry_quote": None,
-                "entry_quote_out_amount": None,
-                "exec_out_amount": None,
-                "effective_slippage_bps": None,
-                "entry_fee_components": None,
-                "entry_fee_sol": 0.0,
-                "attempts": [],
-                "error": None,
-                "updated_at": int(time.time() * 1000),
-            }
+            cls._new_entry_delay_sweep_item(entry_ts, delay_ms)
             for delay_ms in ENTRY_DELAY_SWEEP_MS
         ]
 
@@ -641,27 +755,19 @@ class ExecutionAwareMixin:
             if int(delay_ms) in existing:
                 item = existing[int(delay_ms)]
             else:
-                item = {
-                    "delay_ms": int(delay_ms),
-                    "target_ts": entry_ts + int(delay_ms),
-                    "status": "pending",
-                    "started_at_ms": None,
-                    "observed_at_ms": None,
-                    "observation_delay_ms": None,
-                    "entry_quote": None,
-                    "entry_quote_out_amount": None,
-                    "exec_out_amount": None,
-                    "effective_slippage_bps": None,
-                    "entry_fee_components": None,
-                    "entry_fee_sol": 0.0,
-                    "attempts": [],
-                    "error": None,
-                    "updated_at": int(time.time() * 1000),
-                }
+                item = self._new_entry_delay_sweep_item(
+                    entry_ts, delay_ms
+                )
                 items.append(item)
                 changed = True
             if item.get("target_ts") is None:
                 item["target_ts"] = entry_ts + int(delay_ms)
+                changed = True
+            target_ts = int(item.get("target_ts"))
+            if item.get("request_deadline_ts") is None:
+                item["request_deadline_ts"] = (
+                    target_ts + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                )
                 changed = True
         items.sort(key=lambda item: int(item.get("delay_ms") or 0))
         return changed
@@ -701,6 +807,13 @@ class ExecutionAwareMixin:
                 item.update(
                     {
                         "status": ENTRY_DELAY_SWEEP_UNAVAILABLE_AFTER_RESTART,
+                        "request_alignment": (
+                            ENTRY_DELAY_SWEEP_ALIGNMENT_MISSED_RESTART
+                        ),
+                        "request_started_at_ms": None,
+                        "request_start_delay_ms": None,
+                        "quote_completed_at_ms": None,
+                        "quote_provider_latency_ms": None,
                         "observed_at_ms": None,
                         "observation_delay_ms": None,
                         "error": "target_ts_passed_before_restart",
@@ -710,6 +823,129 @@ class ExecutionAwareMixin:
                 changed = True
         return changed
 
+    def _start_execution_entry_delay_sweep(
+        self,
+        pending: Any,
+        entry_ts: int,
+        entry_px: float,
+    ) -> bool:
+        """Start time-aligned sweep intervals at the original accepted print.
+
+        Called from the primary entry acceptance hook before any primary quote
+        or position open. Sweep rows remain staged in memory and are promoted
+        into ``_execution_entries`` only if the primary entry actually opens.
+        This keeps the sweep isolated from primary entries, skips, balance and
+        state while removing the old post-open scheduling delay.
+        """
+        if not self._execution_entry_delay_sweep_enabled():
+            return False
+        key = self._execution_key(pending.mint, entry_ts)
+        if key in self._execution_entries:
+            return False
+        existing_task = self._execution_delay_sweep_tasks.get(key)
+        if existing_task is not None and not existing_task.done():
+            return False
+        if key in self._execution_delay_sweep_staging:
+            return False
+        now_ms = int(time.time() * 1000)
+        latency_ms = sample_entry_latency_ms(
+            pending.mint,
+            int(entry_ts),
+            seed=self.config.execution_latency_seed,
+        )
+        record = {
+            "status": "pending",
+            "key": key,
+            "mint": pending.mint,
+            "entry_ts": int(entry_ts),
+            "trigger_ts": int(pending.trigger_ts),
+            "notional_sol": float(self.config.notional_sol),
+            "latency_ms": latency_ms,
+            "target_ts": int(entry_ts) + latency_ms,
+            "attempts": [],
+            "entry_fee_sol": 0.0,
+            "created_at": now_ms,
+        }
+        self._ensure_entry_delay_sweep(record, now_ms=now_ms)
+        snapshot = {
+            "mint": pending.mint,
+            "entry_ts": int(entry_ts),
+            "trigger_ts": int(pending.trigger_ts),
+            "notional_sol": float(self.config.notional_sol),
+            "entry_px": float(entry_px),
+            "pool": pending.pool,
+            "pool_id": pending.pool_id,
+            "liquidity_sol": pending.liquidity_sol,
+        }
+        self._execution_delay_sweep_staging[key] = record
+        self._spawn_execution_delay_sweep_observer(key, record, snapshot)
+        return True
+
+    def _abandon_execution_entry_delay_sweep(
+        self, mint: str, entry_ts: int | None
+    ) -> None:
+        """Drop staged sweep work for an entry that never opened."""
+        if entry_ts is None or not self._execution_entry_delay_sweep_enabled():
+            return
+        key = self._execution_key(str(mint), int(entry_ts))
+        if key in self._execution_entries:
+            return
+        self._execution_delay_sweep_staging.pop(key, None)
+        task = self._execution_delay_sweep_tasks.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+        self._execution_quote_requests.pop(key, None)
+
+    def _spawn_execution_delay_sweep_observer(
+        self, key: str, record: dict[str, Any], snapshot: dict[str, Any]
+    ) -> None:
+        """Start one tracked sweep observer task for a trade key."""
+        if not self._execution_entry_delay_sweep_enabled():
+            return
+        existing = self._execution_delay_sweep_tasks.get(key)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(
+            self._execution_delay_sweep_observer(key, record, snapshot)
+        )
+        self._execution_delay_sweep_tasks[key] = task
+        self.quote_tasks.add(task)
+
+        def _done(_task: asyncio.Task[None]) -> None:
+            """Release task tracking and log unexpected sweep failures."""
+            self.quote_tasks.discard(_task)
+            if self._execution_delay_sweep_tasks.get(key) is _task:
+                self._execution_delay_sweep_tasks.pop(key, None)
+            if _task.cancelled():
+                return
+            exc = _task.exception()
+            if exc is not None:
+                LOGGER.error(
+                    "execution-aware entry delay sweep observer failed "
+                    "for %s: %s: %s",
+                    key,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        task.add_done_callback(_done)
+
+    async def _execution_delay_sweep_observer(
+        self, key: str, record: dict[str, Any], snapshot: dict[str, Any]
+    ) -> None:
+        """Run the per-interval sweep observer and swallow failures."""
+        try:
+            await self._observe_entry_delay_sweep(key, record, snapshot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - observer never kills lane
+            LOGGER.error(
+                "execution-aware entry delay sweep failed for %s: %s: %s",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+
     def _prepare_execution_entry(self, position: Any) -> bool:
         """Register the planned entry-latency observation before persistence."""
         if not self._execution_aware_enabled():
@@ -717,6 +953,32 @@ class ExecutionAwareMixin:
         key = self._execution_key(position.mint, position.entry_ts)
         if key in self._execution_entries:
             return False
+        staged = self._execution_delay_sweep_staging.pop(key, None)
+        if staged is not None:
+            latency_ms = int(
+                staged.get("latency_ms")
+                if staged.get("latency_ms") is not None
+                else sample_entry_latency_ms(
+                    position.mint,
+                    int(position.entry_ts),
+                    seed=self.config.execution_latency_seed,
+                )
+            )
+            staged.update(
+                {
+                    "status": "pending",
+                    "key": key,
+                    "mint": position.mint,
+                    "entry_ts": int(position.entry_ts),
+                    "trigger_ts": int(position.trigger_ts),
+                    "notional_sol": float(position.notional_sol),
+                    "latency_ms": latency_ms,
+                    "target_ts": int(position.entry_ts) + latency_ms,
+                }
+            )
+            self._ensure_entry_delay_sweep(staged)
+            self._execution_entries[key] = staged
+            return True
         latency_ms = sample_entry_latency_ms(
             position.mint,
             int(position.entry_ts),
@@ -896,10 +1158,11 @@ class ExecutionAwareMixin:
                 self._execution_entry_delay_sweep_enabled()
                 and self._entry_delay_sweep_has_pending(record)
             ):
-                tasks.append(
-                    asyncio.create_task(
-                        self._observe_entry_delay_sweep(key, record, snapshot)
-                    )
+                # A sweep task normally starts at the original accepted print;
+                # only start one here if no live sweep task exists (for
+                # example a restored pending record or a direct observer).
+                self._spawn_execution_delay_sweep_observer(
+                    key, record, snapshot
                 )
             if tasks:
                 await asyncio.gather(*tasks)
@@ -981,6 +1244,10 @@ class ExecutionAwareMixin:
             entry_ts = int(record.get("entry_ts") or snapshot["entry_ts"])
             delay_ms = int(item.get("delay_ms") or 0)
             target_ts = int(item.get("target_ts") or entry_ts + delay_ms)
+            request_deadline_ts = int(
+                item.get("request_deadline_ts")
+                or target_ts + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+            )
             quote_kwargs = self._execution_observer_quote_kwargs()
             priority = int(self.config.execution_priority_fee_lamports)
             tip = int(self.config.execution_jito_tip_lamports)
@@ -1002,6 +1269,17 @@ class ExecutionAwareMixin:
             threshold: int | None = None
             effective_bps: float | None = None
             fee: dict[str, Any] | None = None
+            request_started_at_ms: int | None = None
+            quote_completed_at_ms: int | None = None
+            quote_provider_latency_ms: float | None = None
+            request_start_delay_ms: int | None = None
+            request_alignment = ENTRY_DELAY_SWEEP_ALIGNMENT_NOT_STARTED
+
+            def _on_request_start(stamp: int) -> None:
+                """Capture the actual outbound request start wall time."""
+                nonlocal request_started_at_ms
+                request_started_at_ms = int(stamp)
+
             try:
                 quote, queue_wait_ms = await self._execution_quote_request(
                     key=key,
@@ -1010,10 +1288,17 @@ class ExecutionAwareMixin:
                         mint, notional, None, **quote_kwargs
                     ),
                     timeout_s=self.config.quote_timeout_s + 2.0,
+                    start_deadline_ts=request_deadline_ts,
+                    on_request_start=_on_request_start,
                 )
-            except ExecutionQuoteDeferred as exc:
-                status = exc.reason
-                error = exc.reason
+                quote_completed_at_ms = int(time.time() * 1000)
+            except ExecutionQuoteStartLate as exc:
+                # The interval missed its alignment window. It never sent an
+                # HTTP request, contributes no quote/ratio/PnL and is marked
+                # explicitly unavailable rather than as a late "ok" sample.
+                status = ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE
+                error = str(exc)
+                request_alignment = ENTRY_DELAY_SWEEP_ALIGNMENT_LATE
                 attempts.append(
                     {
                         "attempt": 1,
@@ -1021,11 +1306,31 @@ class ExecutionAwareMixin:
                         "error": error,
                         "ms": round((time.monotonic() - started) * 1000, 1),
                         "queue_wait_ms": queue_wait_ms,
+                        "request_alignment": request_alignment,
+                        "request_deadline_ts": request_deadline_ts,
+                    }
+                )
+            except ExecutionQuoteDeferred as exc:
+                status = exc.reason
+                error = exc.reason
+                request_alignment = (
+                    ENTRY_DELAY_SWEEP_ALIGNMENT_NOT_STARTED
+                )
+                attempts.append(
+                    {
+                        "attempt": 1,
+                        "status": status,
+                        "error": error,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                        "queue_wait_ms": queue_wait_ms,
+                        "request_alignment": request_alignment,
                     }
                 )
             except Exception as exc:  # noqa: BLE001 - recorded failure
                 status = "quote_error"
                 error = self._quote_error_text(exc)
+                if request_started_at_ms is not None:
+                    quote_completed_at_ms = int(time.time() * 1000)
                 attempts.append(
                     {
                         "attempt": 1,
@@ -1033,13 +1338,55 @@ class ExecutionAwareMixin:
                         "error": error,
                         "ms": round((time.monotonic() - started) * 1000, 1),
                         "queue_wait_ms": queue_wait_ms,
+                        "request_alignment": request_alignment,
                     }
                 )
             else:
                 ms = round((time.monotonic() - started) * 1000, 1)
+                if request_started_at_ms is not None:
+                    request_start_delay_ms = int(
+                        request_started_at_ms - target_ts
+                    )
+                    if (
+                        request_start_delay_ms
+                        > ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                    ):
+                        request_alignment = (
+                            ENTRY_DELAY_SWEEP_ALIGNMENT_LATE
+                        )
+                    elif (
+                        request_start_delay_ms
+                        < -ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                    ):
+                        request_alignment = (
+                            ENTRY_DELAY_SWEEP_ALIGNMENT_EARLY
+                        )
+                    else:
+                        request_alignment = (
+                            ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME
+                        )
+                raw_provider_latency = getattr(quote, "latency_ms", None)
+                try:
+                    if raw_provider_latency is not None and not isinstance(
+                        raw_provider_latency, bool
+                    ):
+                        quote_provider_latency_ms = float(raw_provider_latency)
+                except (TypeError, ValueError, OverflowError):
+                    quote_provider_latency_ms = None
                 if not is_actual_jupiter_quote(quote):
                     status = "quote_error"
                     error = "quote_not_jupiter"
+                elif request_started_at_ms is None:
+                    status = ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE
+                    error = "entry_delay_request_not_started"
+                    request_alignment = (
+                        ENTRY_DELAY_SWEEP_ALIGNMENT_NOT_STARTED
+                    )
+                elif request_alignment != (
+                    ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME
+                ):
+                    status = ENTRY_DELAY_SWEEP_UNAVAILABLE_START_LATE
+                    error = "entry_delay_request_start_misaligned"
                 else:
                     out_amount = quote_out_amount(quote)
                     if out_amount is None:
@@ -1063,10 +1410,51 @@ class ExecutionAwareMixin:
                 attempts.append(
                     {
                         "attempt": 1,
-                        "status": "ok" if status == "ok" else "quote_error",
+                        "status": "ok" if status == "ok" else status,
                         "error": error,
                         "ms": ms,
                         "queue_wait_ms": queue_wait_ms,
+                        "request_started_at_ms": request_started_at_ms,
+                        "request_start_delay_ms": request_start_delay_ms,
+                        "request_alignment": request_alignment,
+                        "quote_completed_at_ms": quote_completed_at_ms,
+                        "quote_provider_latency_ms": (
+                            quote_provider_latency_ms
+                        ),
+                    }
+                )
+            if (
+                request_started_at_ms is not None
+                and request_start_delay_ms is None
+            ):
+                request_start_delay_ms = int(
+                    request_started_at_ms - target_ts
+                )
+            if request_started_at_ms is not None and request_alignment in {
+                ENTRY_DELAY_SWEEP_ALIGNMENT_NOT_STARTED,
+                ENTRY_DELAY_SWEEP_ALIGNMENT_LATE,
+            }:
+                # Failure after the request did start: classify actual start
+                # alignment from the recorded outbound request timestamp.
+                if request_start_delay_ms > ENTRY_DELAY_SWEEP_MAX_START_LATE_MS:
+                    request_alignment = ENTRY_DELAY_SWEEP_ALIGNMENT_LATE
+                elif (
+                    request_start_delay_ms
+                    < -ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                ):
+                    request_alignment = ENTRY_DELAY_SWEEP_ALIGNMENT_EARLY
+                else:
+                    request_alignment = ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME
+            if attempts and isinstance(attempts[0], dict):
+                attempts[0].update(
+                    {
+                        "request_started_at_ms": request_started_at_ms,
+                        "request_start_delay_ms": request_start_delay_ms,
+                        "request_alignment": request_alignment,
+                        "quote_completed_at_ms": quote_completed_at_ms,
+                        "quote_provider_latency_ms": (
+                            quote_provider_latency_ms
+                        ),
                     }
                 )
             observed_at_ms = int(time.time() * 1000)
@@ -1074,8 +1462,24 @@ class ExecutionAwareMixin:
                 {
                     "status": status,
                     "started_at_ms": started_at_ms,
-                    "observed_at_ms": observed_at_ms,
-                    "observation_delay_ms": max(0, observed_at_ms - target_ts),
+                    "request_started_at_ms": request_started_at_ms,
+                    "request_start_delay_ms": request_start_delay_ms,
+                    "request_alignment": request_alignment,
+                    "request_deadline_ts": request_deadline_ts,
+                    "quote_completed_at_ms": quote_completed_at_ms,
+                    "quote_provider_latency_ms": (
+                        quote_provider_latency_ms
+                    ),
+                    "observed_at_ms": (
+                        observed_at_ms
+                        if request_started_at_ms is not None
+                        else None
+                    ),
+                    "observation_delay_ms": (
+                        max(0, observed_at_ms - target_ts)
+                        if request_started_at_ms is not None
+                        else None
+                    ),
                     "entry_quote": (
                         quote_audit(quote)
                         if quote is not None and is_actual_jupiter_quote(quote)
@@ -1097,8 +1501,8 @@ class ExecutionAwareMixin:
                     "updated_at": observed_at_ms,
                 }
             )
-            self._execution_entries[key] = record
-            self.persist_state()
+            if self._execution_entries.get(key) is record:
+                self.persist_state()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - one interval must not kill lane
@@ -2386,8 +2790,24 @@ class ExecutionAwareMixin:
                     sweep_row = {
                         "delay_ms": item.get("delay_ms"),
                         "target_ts": item.get("target_ts"),
+                        "request_deadline_ts": item.get(
+                            "request_deadline_ts"
+                        ),
                         "status": item.get("status"),
                         "started_at_ms": item.get("started_at_ms"),
+                        "request_started_at_ms": item.get(
+                            "request_started_at_ms"
+                        ),
+                        "request_start_delay_ms": item.get(
+                            "request_start_delay_ms"
+                        ),
+                        "request_alignment": item.get("request_alignment"),
+                        "quote_completed_at_ms": item.get(
+                            "quote_completed_at_ms"
+                        ),
+                        "quote_provider_latency_ms": item.get(
+                            "quote_provider_latency_ms"
+                        ),
                         "observed_at_ms": item.get("observed_at_ms"),
                         "observation_delay_ms": item.get(
                             "observation_delay_ms"
@@ -2408,12 +2828,18 @@ class ExecutionAwareMixin:
                     }
                     out_amount = item.get("entry_quote_out_amount")
                     threshold_out = item.get("exec_out_amount")
+                    sweep_aligned = (
+                        item.get("status") == "ok"
+                        and item.get("request_alignment")
+                        == ENTRY_DELAY_SWEEP_ALIGNMENT_ON_TIME
+                    )
                     try:
                         sweep_row[
                             "entry_quote_output_ratio_vs_primary"
                         ] = (
                             float(out_amount) / float(primary_amount)
-                            if out_amount is not None
+                            if sweep_aligned
+                            and out_amount is not None
                             and primary_amount
                             and int(primary_amount) > 0
                             else None
@@ -2422,7 +2848,8 @@ class ExecutionAwareMixin:
                             "entry_quote_output_ratio_vs_main_observation"
                         ] = (
                             float(out_amount) / float(main_obs_out)
-                            if out_amount is not None
+                            if sweep_aligned
+                            and out_amount is not None
                             and main_obs_out
                             and int(main_obs_out) > 0
                             else None
@@ -2435,7 +2862,7 @@ class ExecutionAwareMixin:
                             "entry_quote_output_ratio_vs_main_observation"
                         ] = None
                     sweep_ok = (
-                        item.get("status") == "ok"
+                        sweep_aligned
                         and threshold_out is not None
                         and int(threshold_out) > 0
                     )
@@ -2629,6 +3056,18 @@ class ExecutionAwareMixin:
                 row["model"][
                     "entry_delay_sweep_missed_after_restart_policy"
                 ] = "mark_unavailable_never_substitute"
+                row["model"][
+                    "entry_delay_sweep_start_alignment_tolerance_ms"
+                ] = ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                row["model"][
+                    "entry_delay_sweep_late_policy"
+                ] = "mark_unavailable_exclude_from_ratios_and_estimates"
+                row["model"][
+                    "entry_delay_sweep_primary_measurement"
+                ] = "entry_quote_output_ratio_vs_primary"
+                row["model"][
+                    "entry_delay_sweep_pnl_label"
+                ] = "approximate_exit_price_scaled_estimate"
             if not self._is_execution_row_seen(row):
                 append_jsonl(self.execution_trades_path, row, durable=True)
                 self._remember_execution_row(row)
@@ -2865,9 +3304,22 @@ class ExecutionAwareMixin:
                     and int(item.get("delay_ms") or 0) == int(delay_ms)
                 ]
                 statuses: dict[str, int] = {}
+                alignments: dict[str, int] = {}
+                start_delays: list[float] = []
                 for item in items:
                     status = str(item.get("status"))
                     statuses[status] = statuses.get(status, 0) + 1
+                    alignment = item.get("request_alignment")
+                    if alignment is not None:
+                        alignment_key = str(alignment)
+                        alignments[alignment_key] = (
+                            alignments.get(alignment_key, 0) + 1
+                        )
+                    delay = item.get("request_start_delay_ms")
+                    if isinstance(delay, (int, float)) and not isinstance(
+                        delay, bool
+                    ):
+                        start_delays.append(float(delay))
                 ratios = [
                     float(item["entry_quote_output_ratio_vs_primary"])
                     for item in items
@@ -2888,12 +3340,22 @@ class ExecutionAwareMixin:
                     "delay_ms": int(delay_ms),
                     "observations": len(items),
                     "statuses": statuses,
+                    "request_alignment_counts": alignments,
+                    "request_start_delay_max_abs_ms": (
+                        max(abs(value) for value in start_delays)
+                        if start_delays
+                        else None
+                    ),
                     "entry_quote_output_ratio_vs_primary_mean": (
                         sum(ratios) / len(ratios) if ratios else None
                     ),
+                    "entry_quote_output_ratio_vs_primary_count": len(ratios),
                     "execution_adjusted_estimate_count": len(estimates),
                     "execution_adjusted_pnl_estimate_sol": (
                         sum(estimates) if estimates else 0.0
+                    ),
+                    "execution_adjusted_pnl_estimate_basis": (
+                        ENTRY_DELAY_SWEEP_ESTIMATE_BASIS
                     ),
                     "execution_expected_estimate_count": len(
                         expected_estimates
@@ -2907,6 +3369,14 @@ class ExecutionAwareMixin:
             sweep_summary = {
                 "enabled": sweep_enabled,
                 "intervals_ms": list(ENTRY_DELAY_SWEEP_MS),
+                "request_start_alignment_tolerance_ms": (
+                    ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                ),
+                "primary_measurement": (
+                    "entry_quote_output_ratio_vs_primary"
+                ),
+                "pnl_estimates_are_approximate": True,
+                "pnl_estimate_basis": ENTRY_DELAY_SWEEP_ESTIMATE_BASIS,
                 "by_delay_ms": by_delay,
             }
         return {

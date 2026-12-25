@@ -28,6 +28,7 @@ import asyncio
 import base64
 import json
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -36,6 +37,11 @@ import httpx
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
+DEFAULT_JITO_URL = (
+    "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles"
+)
+DEFAULT_MAX_NOTIONAL_SOL = 0.04
+ONCHAIN_FILL_VERIFICATION_COMMITMENT = "confirmed"
 
 ENTRY_TIMESTAMP_FIELDS: tuple[str, ...] = (
     "signal_received_ms",
@@ -48,6 +54,15 @@ ENTRY_TIMESTAMP_FIELDS: tuple[str, ...] = (
     "transaction_processed_ms",
     "transaction_confirmed_ms",
     "actual_fill_ms",
+)
+
+# Additional observation timestamps kept separate from the ten requested
+# entry-stage fields so confirmation observation is never conflated with a
+# verified on-chain fill.
+OBSERVATION_TIMESTAMP_FIELDS: tuple[str, ...] = (
+    "confirmation_observed_ms",
+    "provider_reported_fill_ms",
+    "onchain_fill_verified_ms",
 )
 
 JUPITER_ORDER_EXECUTE = "jupiter_order_execute"
@@ -129,6 +144,9 @@ class EntryExecutionTiming:
     transaction_processed_ms: int | None = None
     transaction_confirmed_ms: int | None = None
     actual_fill_ms: int | None = None
+    confirmation_observed_ms: int | None = None
+    provider_reported_fill_ms: int | None = None
+    onchain_fill_verified_ms: int | None = None
     stage_notes: list[str] = field(default_factory=list)
 
     def mark(self, name: str, value: int | None = None) -> int:
@@ -140,6 +158,22 @@ class EntryExecutionTiming:
             raise ValueError(f"entry timestamp already recorded: {name}")
         setattr(self, name, stamp)
         return stamp
+
+    def observe(self, name: str, value: int | None = None) -> int:
+        """Record one supplemental observation timestamp exactly once."""
+        if name not in OBSERVATION_TIMESTAMP_FIELDS:
+            raise ValueError(f"unknown observation timestamp: {name}")
+        stamp = int(_now_ms() if value is None else value)
+        if getattr(self, name) is not None:
+            raise ValueError(f"observation timestamp already recorded: {name}")
+        setattr(self, name, stamp)
+        return stamp
+
+    def observation_timestamps(self) -> dict[str, int | None]:
+        """Return supplemental observation timestamps."""
+        return {
+            name: getattr(self, name) for name in OBSERVATION_TIMESTAMP_FIELDS
+        }
 
     def note(self, text: str) -> None:
         """Append an audit note explaining co-observed stages."""
@@ -177,13 +211,25 @@ class EntryPathBenchmarkConfig:
     jupiter_api_key: str = field(default="", repr=False)
     rpc_url: str = field(default="", repr=False)
     pumpapi_url: str = "https://api.pumpapi.io"
-    jito_url: str = "https://mainnet.block-engine.jito.wtf/api/v1/bundles"
+    jito_url: str = DEFAULT_JITO_URL
     jito_uuid: str = field(default="", repr=False)
     beam_url: str = field(default="", repr=False)
     beam_api_key: str = field(default="", repr=False)
     beam_mode: str = "fastest"
     beam_provider: str = ""
     beam_provider_tip_verified: bool = False
+    expected_pool: str = ""
+    # Function-level broadcast gate. CLI populates this from the loaded
+    # dotenv/process env; direct callers default to the process env value and
+    # must explicitly opt in when LIVE_TRADING_ENABLED=1 is set.
+    live_trading_enabled: bool = field(
+        default_factory=lambda: str(
+            os.environ.get("LIVE_TRADING_ENABLED", "")
+        ).strip()
+        == "1",
+        repr=False,
+    )
+    max_notional_sol: float = DEFAULT_MAX_NOTIONAL_SOL
     priority_fee_lamports: int = 2_000
     jito_tip_lamports: int = 10_000
     slippage_bps: int = 50
@@ -210,6 +256,13 @@ class EntryPathBenchmarkConfig:
             raise ValueError("taker_pubkey is required")
         if not math.isfinite(self.notional_sol) or self.notional_sol <= 0:
             raise ValueError("notional_sol must be positive and finite")
+        if (
+            not math.isfinite(self.max_notional_sol)
+            or self.max_notional_sol <= 0
+        ):
+            raise ValueError(
+                "max_notional_sol must be positive and finite"
+            )
         if self.slippage_bps < 0 or self.slippage_bps > 10_000:
             raise ValueError("slippage_bps must be in [0, 10000]")
         if self.max_slippage_bps < self.slippage_bps:
@@ -288,6 +341,119 @@ def transaction_signature(signed_b64: str) -> str | None:
         return signature or None
     except Exception:  # noqa: BLE001 - signature is optional metadata
         return None
+
+
+def _int_or_none(value: Any) -> int | None:
+    """Return a positive integer representation of a JSON amount if valid."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _inspect_pumpapi_transaction(
+    transaction_b64: str,
+    config: EntryPathBenchmarkConfig,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Inspect a PumpAPI unsigned transaction before path comparison.
+
+    A PumpAPI local transaction must pay from the requested taker wallet and
+    reference the requested mint. When ``expected_pool`` is configured the
+    pool account must also be present, and any input/output amounts returned
+    by the provider must match the requested notional. This prevents
+    comparing a transaction built for a different mint, wallet, amount or
+    pool.
+    """
+    try:
+        from solders.transaction import VersionedTransaction
+
+        raw = base64.b64decode(transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+        account_keys = [str(key) for key in tx.message.account_keys]
+    except Exception as exc:  # noqa: BLE001 - never echo transaction payload
+        raise EntryBenchmarkError(
+            f"pumpapi_local_transaction_invalid:{type(exc).__name__}"
+        ) from exc
+    if config.mint not in account_keys:
+        raise EntryBenchmarkError("pumpapi_local_mint_mismatch")
+    if config.taker_pubkey not in account_keys:
+        raise EntryBenchmarkError("pumpapi_local_taker_mismatch")
+    if not account_keys or account_keys[0] != config.taker_pubkey:
+        raise EntryBenchmarkError("pumpapi_local_taker_not_fee_payer")
+
+    expected_pool = str(config.expected_pool or "").strip()
+    pool_present: bool | None = None
+    if expected_pool:
+        if expected_pool not in account_keys:
+            raise EntryBenchmarkError("pumpapi_local_pool_mismatch")
+        pool_present = True
+
+    requested_in_amount = max(
+        1, round(float(config.notional_sol) * LAMPORTS_PER_SOL)
+    )
+    reported_in_amount = None
+    for key in ("inAmount", "inputAmount", "amount"):
+        candidate = _int_or_none(metadata.get(key))
+        if candidate is not None:
+            reported_in_amount = candidate
+            break
+    if (
+        reported_in_amount is not None
+        and reported_in_amount != requested_in_amount
+    ):
+        raise EntryBenchmarkError(
+            "pumpapi_local_input_amount_mismatch"
+        )
+    reported_out_amount = None
+    for key in ("outAmount", "outputAmount"):
+        candidate = _int_or_none(metadata.get(key))
+        if candidate is not None:
+            reported_out_amount = candidate
+            break
+    reported_mint = str(
+        metadata.get("mint") or metadata.get("outputMint") or ""
+    ).strip()
+    if reported_mint and reported_mint != config.mint:
+        raise EntryBenchmarkError("pumpapi_local_response_mint_mismatch")
+    response_pool = str(
+        metadata.get("pool")
+        or metadata.get("poolId")
+        or metadata.get("pool_id")
+        or ""
+    ).strip()
+    # Best-effort program id inspection for comparison audit context.
+    program_ids: list[str] = []
+    try:
+        for instruction in tx.message.instructions:
+            index = int(instruction.program_id_index)
+            if 0 <= index < len(account_keys):
+                program_id = account_keys[index]
+                if program_id not in program_ids:
+                    program_ids.append(program_id)
+    except Exception:  # noqa: BLE001 - metadata is optional audit detail
+        program_ids = []
+    return {
+        "transaction_inspected": True,
+        "requested_mint_present": True,
+        "requested_taker_present": True,
+        "taker_is_fee_payer": True,
+        "expected_pool": expected_pool or None,
+        "expected_pool_present": pool_present,
+        "response_pool": response_pool or None,
+        "reported_in_amount": reported_in_amount,
+        "requested_in_amount": requested_in_amount,
+        "input_amount_verified": (
+            reported_in_amount == requested_in_amount
+            if reported_in_amount is not None
+            else None
+        ),
+        "reported_out_amount": reported_out_amount,
+        "program_ids": program_ids,
+    }
 
 
 def _response_json(
@@ -447,6 +613,7 @@ async def _get_pumpapi_local_transaction(
         raise EntryBenchmarkError("pumpapi_local_empty_response")
 
     transaction_b64: str | None = None
+    response_metadata: dict[str, Any] = {}
     try:
         parsed = json.loads(raw)
     except ValueError:
@@ -454,6 +621,7 @@ async def _get_pumpapi_local_transaction(
     if isinstance(parsed, dict):
         if parsed.get("err"):
             raise EntryBenchmarkError("pumpapi_local_rejected")
+        response_metadata = parsed
         transaction = parsed.get("transaction")
         if isinstance(transaction, str) and transaction:
             transaction_b64 = transaction
@@ -487,16 +655,26 @@ async def _get_pumpapi_local_transaction(
         )
     if not transaction_b64:
         raise EntryBenchmarkError("pumpapi_local_no_transaction")
+    inspection = _inspect_pumpapi_transaction(
+        transaction_b64, config, response_metadata
+    )
     timing.mark("quote_completed_ms")
     timing.mark("transaction_built_ms")
     timing.note("pumpapi_local_returns_unsigned_transaction_directly")
+    timing.note("pumpapi_local_transaction_inspected_before_comparison")
+    request_id = (
+        response_metadata.get("requestId")
+        or response_metadata.get("request_id")
+    )
     return {
         "transaction": transaction_b64,
-        "request_pool": "",
-        "request_id": None,
-        "in_amount": max(1, round(config.notional_sol * LAMPORTS_PER_SOL)),
-        "out_amount": None,
+        "request_pool": inspection.get("response_pool") or "",
+        "request_id": request_id,
+        "in_amount": inspection.get("reported_in_amount")
+        or inspection["requested_in_amount"],
+        "out_amount": inspection.get("reported_out_amount"),
         "router": "pumpapi_local",
+        "inspection": inspection,
     }
 
 
@@ -564,16 +742,153 @@ async def _poll_confirmation(
             if confirmation in {"confirmed", "finalized"}:
                 if timing.transaction_confirmed_ms is None:
                     timing.mark("transaction_confirmed_ms", now)
-                # Fill timing is stamped once the confirmed status is observed.
-                # The benchmark does not parse token balances to avoid another
-                # round trip in the latency measurement.
+                    timing.observe("confirmation_observed_ms", now)
+                # Confirmation is only the receipt status. It is not an
+                # actual fill; run_entry_path_benchmark verifies the on-chain
+                # token balance delta separately before stamping
+                # ``actual_fill_ms``.
                 timing.note(
-                    "actual_fill_ms_is_confirmed_status_observation"
+                    "transaction_confirmed_ms_is_confirmation_status_observation"
                 )
-                timing.mark("actual_fill_ms", now)
+                timing.note(
+                    "actual_fill_ms_requires_onchain_balance_verification"
+                )
                 return
         if time.monotonic() >= deadline:
             raise EntryBenchmarkError("confirmation_timeout")
+        await asyncio.sleep(config.poll_interval_s)
+
+
+def _token_balance_total(
+    rows: object,
+    *,
+    mint: str,
+    owner: str,
+) -> int | None:
+    """Sum parsed token balances for one owner/mint pair."""
+    if not isinstance(rows, list):
+        return None
+    total = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("mint") != mint or row.get("owner") != owner:
+            continue
+        try:
+            total += int(row["uiTokenAmount"]["amount"])  # type: ignore[index]
+        except (KeyError, TypeError, ValueError):
+            return None
+    return total
+
+
+async def _verify_onchain_fill(
+    client: httpx.AsyncClient,
+    config: EntryPathBenchmarkConfig,
+    timing: EntryExecutionTiming,
+    signature: str | None,
+) -> dict[str, Any]:
+    """Verify the confirmed transaction moved the requested mint to the taker.
+
+    This is intentionally separate from confirmation-status observation.
+    ``actual_fill_ms`` is stamped only after ``getTransaction`` shows a
+    positive post-minus-pre token balance delta for ``config.mint`` owned by
+    ``config.taker_pubkey``. It records the observation time of that verified
+    on-chain evidence, never the earlier confirmation-status timestamp.
+    """
+    info: dict[str, Any] = {
+        "status": "unavailable",
+        "verified": False,
+        "signature_present": bool(signature),
+        "token_balance_delta_raw": None,
+        "verified_at_ms": None,
+        "error": None,
+    }
+    if not signature:
+        info["status"] = "unavailable_missing_signature"
+        info["error"] = "missing_signature"
+        timing.note("actual_fill_ms_unavailable_missing_signature")
+        return info
+    if not str(config.rpc_url or "").strip():
+        info["status"] = "unavailable_missing_rpc_url"
+        info["error"] = "missing_rpc_url"
+        timing.note("actual_fill_ms_unavailable_missing_rpc_url")
+        return info
+    deadline = time.monotonic() + config.poll_timeout_s
+    while True:
+        try:
+            result = await _rpc_call(
+                client,
+                config.rpc_url,
+                "getTransaction",
+                [
+                    signature,
+                    {
+                        "encoding": "jsonParsed",
+                        "commitment": ONCHAIN_FILL_VERIFICATION_COMMITMENT,
+                        "maxSupportedTransactionVersion": 0,
+                    },
+                ],
+                timeout_s=config.timeout_s,
+                context="get_transaction",
+            )
+        except EntryBenchmarkError as exc:
+            info["status"] = "rpc_error"
+            info["error"] = exc.reason
+            timing.note("actual_fill_ms_unavailable_onchain_verification_error")
+            return info
+        if isinstance(result, dict):
+            meta = result.get("meta")
+            if not isinstance(meta, dict):
+                info["status"] = "meta_unavailable"
+                info["error"] = "missing_meta"
+                timing.note(
+                    "actual_fill_ms_unavailable_missing_onchain_meta"
+                )
+                return info
+            if meta.get("err"):
+                raise EntryBenchmarkError("transaction_failed_onchain")
+            pre = _token_balance_total(
+                meta.get("preTokenBalances"),
+                mint=config.mint,
+                owner=config.taker_pubkey,
+            )
+            post = _token_balance_total(
+                meta.get("postTokenBalances"),
+                mint=config.mint,
+                owner=config.taker_pubkey,
+            )
+            if pre is not None and post is not None:
+                delta = post - pre
+                info["token_balance_delta_raw"] = delta
+                if delta > 0:
+                    verified_ms = _now_ms()
+                    timing.observe("onchain_fill_verified_ms", verified_ms)
+                    try:
+                        timing.mark("actual_fill_ms", verified_ms)
+                    except ValueError:
+                        pass
+                    timing.note(
+                        "actual_fill_ms_is_onchain_balance_verified_observation"
+                    )
+                    info["status"] = "verified"
+                    info["verified"] = True
+                    info["verified_at_ms"] = verified_ms
+                    return info
+                info["status"] = "not_verified"
+                info["error"] = "no_requested_mint_token_delta"
+                timing.note(
+                    "actual_fill_ms_unavailable_no_requested_mint_delta"
+                )
+                return info
+            info["status"] = "meta_unavailable"
+            info["error"] = "missing_token_balances"
+            timing.note("actual_fill_ms_unavailable_missing_token_balances")
+            return info
+        if time.monotonic() >= deadline:
+            info["status"] = "unavailable_timeout"
+            info["error"] = "transaction_not_found"
+            timing.note("actual_fill_ms_unavailable_transaction_not_found")
+            return info
         await asyncio.sleep(config.poll_interval_s)
 
 
@@ -626,11 +941,14 @@ async def _broadcast_jupiter_execute(
     )
     payload = _response_json(response, context="jupiter_execute")
     timing.mark("rpc_accepted_ms")
-    # The /execute response reports the confirmed swap result (or a terminal
-    # failure) in one HTTP response; processed/confirmed are co-observed.
+    # The /execute response reports the accepted/confirmed swap result (or a
+    # terminal failure) in one HTTP response; processed/confirmed are
+    # co-observed. The provider-reported swap amounts are recorded separately
+    # and are not treated as verified on-chain fill time.
     now = _now_ms()
     timing.mark("transaction_processed_ms", now)
     timing.mark("transaction_confirmed_ms", now)
+    timing.observe("confirmation_observed_ms", now)
     timing.note(
         "jupiter_execute_reports_accepted_and_confirmed_in_one_response"
     )
@@ -638,7 +956,14 @@ async def _broadcast_jupiter_execute(
     out_raw = _first_amount(payload, "totalOutputAmount", "outAmount", "outputAmount")
     if in_raw is None or out_raw is None:
         raise EntryBenchmarkError("jupiter_execute_missing_executed_amounts")
-    timing.mark("actual_fill_ms")
+    reported_ms = _now_ms()
+    timing.observe("provider_reported_fill_ms", reported_ms)
+    timing.note(
+        "provider_reported_fill_ms_is_jupiter_execute_response_observation"
+    )
+    timing.note(
+        "actual_fill_ms_requires_onchain_balance_verification"
+    )
     signature = str(payload.get("signature") or "") or transaction_signature(
         signed_b64
     )
@@ -765,18 +1090,36 @@ async def run_entry_path_benchmark(
     approve_broadcast: bool = False,
     signer: SignerCallback | None = None,
     client: httpx.AsyncClient | None = None,
+    signal_received_ms: int | None = None,
 ) -> dict[str, Any]:
     """Measure one entry path and return its complete timestamp row.
 
     ``stage="quote"`` builds the unsigned transaction without signing or
     broadcasting. ``stage="sign"`` also signs locally and stops. Broadcast is
-    refused unless both ``stage="broadcast"`` and ``approve_broadcast=True``
-    are supplied explicitly by the operator.
+    refused inside this function unless ``stage="broadcast"``,
+    ``approve_broadcast=True``, ``config.live_trading_enabled`` is true
+    (populated from ``LIVE_TRADING_ENABLED=1`` by the CLI or environment),
+    and ``notional_sol`` is finite, positive and within
+    ``config.max_notional_sol``.
+
+    ``signal_received_ms`` should be the original upstream signal event time;
+    when omitted the benchmark call time is recorded and labeled as such.
     """
     if stage not in ENTRY_STAGES:
         raise ValueError(f"unknown stage: {stage}")
+    if not math.isfinite(config.notional_sol) or config.notional_sol <= 0:
+        raise EntryBenchmarkError("invalid_notional")
+    if (
+        not math.isfinite(config.max_notional_sol)
+        or config.max_notional_sol <= 0
+    ):
+        raise EntryBenchmarkError("invalid_max_notional")
+    if config.notional_sol > config.max_notional_sol:
+        raise EntryBenchmarkError("notional_exceeds_hard_cap")
     if stage == STAGE_BROADCAST and not approve_broadcast:
         raise EntryBenchmarkError("broadcast_not_approved")
+    if stage == STAGE_BROADCAST and not config.live_trading_enabled:
+        raise EntryBenchmarkError("live_trading_not_enabled")
     if stage in {STAGE_SIGN, STAGE_BROADCAST} and signer is None:
         raise EntryBenchmarkError("signer_required")
     if (
@@ -792,9 +1135,29 @@ async def run_entry_path_benchmark(
         and not str(config.rpc_url or "").strip()
     ):
         raise EntryBenchmarkError("broadcast_requires_rpc_url")
+    if signal_received_ms is not None:
+        if isinstance(signal_received_ms, bool):
+            raise ValueError("signal_received_ms must be a positive integer")
+        try:
+            signal_value = int(signal_received_ms)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "signal_received_ms must be a positive integer"
+            ) from exc
+        if signal_value <= 0:
+            raise ValueError("signal_received_ms must be a positive integer")
+    else:
+        signal_value = None
 
     timing = EntryExecutionTiming()
-    timing.mark("signal_received_ms")
+    if signal_value is None:
+        timing.mark("signal_received_ms")
+        signal_source = "benchmark_call_time"
+        timing.note("signal_received_ms_is_benchmark_call_time")
+    else:
+        timing.mark("signal_received_ms", signal_value)
+        signal_source = "caller_supplied_signal_event"
+        timing.note("signal_received_ms_supplied_by_caller")
     owns_client = client is None
     active_client = client or httpx.AsyncClient()
     result: dict[str, Any] = {
@@ -813,15 +1176,19 @@ async def run_entry_path_benchmark(
         "broadcast_approved": bool(stage == STAGE_BROADCAST and approve_broadcast),
         "mint": config.mint,
         "notional_sol": float(config.notional_sol),
+        "max_notional_sol": float(config.max_notional_sol),
         "priority_fee_lamports": int(config.priority_fee_lamports),
         "jito_tip_lamports": int(config.jito_tip_lamports),
         "slippage_bps": int(config.slippage_bps),
+        "signal_received_source": signal_source,
         "status": "in_progress",
         "error": None,
         "quote": None,
         "execution": None,
         "timestamps": {},
+        "observations": {},
         "latencies_ms": {},
+        "fill_verification": None,
     }
     try:
         if config.path == JUPITER_ORDER_EXECUTE:
@@ -846,7 +1213,9 @@ async def run_entry_path_benchmark(
                 "request_id": order.get("request_id"),
                 "in_amount": order.get("in_amount"),
                 "out_amount": order.get("out_amount"),
+                "request_pool": order.get("request_pool") or None,
                 "slippage_bps": config.slippage_bps,
+                "inspection": order.get("inspection"),
             }
 
         signed: str | None = None
@@ -879,6 +1248,17 @@ async def run_entry_path_benchmark(
             else:
                 raise EntryBenchmarkError("unknown_delivery")
             result["execution"] = execution
+            result["fill_verification"] = await _verify_onchain_fill(
+                active_client,
+                config,
+                timing,
+                (
+                    str(execution.get("signature") or "")
+                    if isinstance(execution, dict)
+                    else None
+                )
+                or None,
+            )
         result["status"] = "ok"
     except EntryBenchmarkError as exc:
         result["status"] = "error"
@@ -888,6 +1268,7 @@ async def run_entry_path_benchmark(
         result["error"] = f"unexpected:{type(exc).__name__}"
     finally:
         result["timestamps"] = timing.timestamps()
+        result["observations"] = timing.observation_timestamps()
         result["latencies_ms"] = timing.latencies_ms()
         result["stage_notes"] = list(timing.stage_notes)
         result["recorded_at_ms"] = _now_ms()
@@ -910,7 +1291,10 @@ def compare_entry_path_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "status": row.get("status"),
             "error": row.get("error"),
             "timestamps": row.get("timestamps"),
+            "observations": row.get("observations"),
             "latencies_ms": row.get("latencies_ms"),
+            "fill_verification": row.get("fill_verification"),
+            "signal_received_source": row.get("signal_received_source"),
             "stage_notes": row.get("stage_notes"),
         }
     return {
@@ -1019,6 +1403,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll-timeout-s", type=float, default=20.0)
     parser.add_argument("--poll-interval-s", type=float, default=0.25)
     parser.add_argument(
+        "--signal-received-ms",
+        type=int,
+        default=None,
+        help=(
+            "original upstream signal event epoch-ms; defaults to benchmark "
+            "call time and is labeled accordingly"
+        ),
+    )
+    parser.add_argument(
+        "--expected-pool",
+        default="",
+        help="expected PumpAPI pool account pubkey to verify in the tx",
+    )
+    parser.add_argument(
         "--stage",
         choices=ENTRY_STAGES,
         default=STAGE_QUOTE,
@@ -1056,11 +1454,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if not math.isfinite(args.notional_sol) or args.notional_sol <= 0:
         parser.error("--notional-sol must be positive and finite")
+    if (
+        not math.isfinite(args.max_notional_sol)
+        or args.max_notional_sol <= 0
+    ):
+        parser.error("--max-notional-sol must be positive and finite")
     if args.notional_sol > args.max_notional_sol:
         parser.error(
             f"--notional-sol {args.notional_sol:g} exceeds hard cap "
             f"{args.max_notional_sol:g}"
         )
+    if args.signal_received_ms is not None and args.signal_received_ms <= 0:
+        parser.error("--signal-received-ms must be positive")
     if args.stage == STAGE_BROADCAST:
         if not args.approve_live_broadcast:
             parser.error(
@@ -1110,8 +1515,7 @@ def main(argv: list[str] | None = None) -> int:
             env.get("PUMPAPI_URL") or "https://api.pumpapi.io"
         ),
         jito_url=str(
-            env.get("JITO_BLOCK_ENGINE_URL")
-            or "https://mainnet.block-engine.jito.wtf/api/v1/bundles"
+            env.get("JITO_BLOCK_ENGINE_URL") or DEFAULT_JITO_URL
         ),
         jito_uuid=jito_uuid,
         beam_url=str(env.get("RPCFAST_BEAM") or ""),
@@ -1120,6 +1524,11 @@ def main(argv: list[str] | None = None) -> int:
         beam_provider=args.beam_provider.strip()
         or str(env.get("RPCFAST_BEAM_PROVIDER") or ""),
         beam_provider_tip_verified=bool(args.beam_provider_tip_verified),
+        expected_pool=args.expected_pool.strip(),
+        live_trading_enabled=(
+            str(env.get("LIVE_TRADING_ENABLED", "")).strip() == "1"
+        ),
+        max_notional_sol=float(args.max_notional_sol),
         priority_fee_lamports=int(args.priority_fee_lamports),
         jito_tip_lamports=int(args.jito_tip_lamports),
         slippage_bps=int(args.slippage_bps),
@@ -1134,6 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
                 stage=args.stage,
                 approve_broadcast=bool(args.approve_live_broadcast),
                 signer=signer,
+                signal_received_ms=args.signal_received_ms,
             )
         )
     except EntryBenchmarkError as exc:
