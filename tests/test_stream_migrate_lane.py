@@ -7920,6 +7920,486 @@ class ExecutionAwarePaperTests(unittest.TestCase):
             self.assertIsNotNone(row["quoted_exit"]["observed_at_ms"])
             self.assertIsNotNone(row["execution_expected_pnl"])
 
+    def _sweep_quotes(self, *, fail_entry_call: int | None = None):
+        outer = self
+
+        class SweepQuotes:
+            def __init__(self) -> None:
+                self.entry_calls = 0
+                self.entry_kwargs: list[dict] = []
+                self.entry_times: list[int] = []
+                self.sell_calls: list[int] = []
+                self.sell_kwargs: list[dict] = []
+
+            async def entry_quote(
+                self, mint, notional_sol, reference_price_sol, **kwargs
+            ):
+                self.entry_calls += 1
+                self.entry_kwargs.append(dict(kwargs))
+                self.entry_times.append(int(time.time() * 1000))
+                if fail_entry_call == self.entry_calls:
+                    raise QuoteError("quote_error", "temporary")
+                if self.entry_calls == 1:
+                    out = outer.PRIMARY_OUT
+                elif self.entry_calls == 2:
+                    out = outer.EXEC_OUT
+                else:
+                    # Distinct output for every distinct quote request.
+                    out = outer.EXEC_OUT - (self.entry_calls - 2) * 1_000_000_000
+                return self._fill(
+                    in_amount=int(round(notional_sol * 1_000_000_000)),
+                    out_amount=out,
+                    threshold=outer._threshold(out),
+                )
+
+            async def exit_quote(self, *args, **kwargs):
+                return self._fill(
+                    in_amount=outer.PRIMARY_OUT,
+                    out_amount=outer.PRIMARY_SELL_OUT,
+                    threshold=outer._threshold(outer.PRIMARY_SELL_OUT),
+                )
+
+            async def sell_quote_raw(self, mint, amount_raw, **kwargs):
+                self.sell_calls.append(int(amount_raw))
+                self.sell_kwargs.append(dict(kwargs))
+                if int(amount_raw) == outer.PRIMARY_OUT:
+                    out = outer.PRIMARY_SELL_OUT
+                else:
+                    out = outer.EXEC_SELL_OUT
+                return self._fill(
+                    in_amount=int(amount_raw),
+                    out_amount=out,
+                    threshold=outer._threshold(out),
+                )
+
+            async def close(self) -> None:
+                return None
+
+            _fill = staticmethod(outer._fill)
+
+        return SweepQuotes()
+
+    def test_entry_delay_sweep_captures_five_distinct_time_aligned_quotes(
+        self,
+    ) -> None:
+        from stream_lane.execution_aware import ENTRY_DELAY_SWEEP_MS
+
+        self.assertEqual(ENTRY_DELAY_SWEEP_MS, (100, 250, 500, 750, 1_000))
+        with tempfile.TemporaryDirectory() as tmp:
+            quotes = self._sweep_quotes()
+            lane, row = self._run_closed_trade_async(
+                tmp,
+                config_overrides={
+                    "execution_entry_delay_sweep": True,
+                    "execution_quote_budget_per_trade": 9,
+                },
+                quotes=quotes,
+            )
+            self.assertTrue(row["model"]["entry_delay_sweep_enabled"])
+            self.assertEqual(
+                row["model"]["entry_delay_sweep_ms"],
+                [100, 250, 500, 750, 1_000],
+            )
+            self.assertEqual(
+                row["model"]["entry_delay_sweep_missed_after_restart_policy"],
+                "mark_unavailable_never_substitute",
+            )
+            sweeps = row["entry_delay_sweep"]
+            self.assertEqual(
+                [item["delay_ms"] for item in sweeps],
+                [100, 250, 500, 750, 1_000],
+            )
+            self.assertEqual(len(quotes.entry_kwargs), 7)  # primary + main + 5
+            observer_kwargs = [
+                kwargs
+                for kwargs in quotes.entry_kwargs
+                if kwargs.get("max_attempts") == 1
+            ]
+            self.assertEqual(len(observer_kwargs), 6)
+            self.assertTrue(
+                all(kwargs.get("single_slippage_bps") == 50 for kwargs in observer_kwargs)
+            )
+            outputs = set()
+            previous_started = 0
+            previous_observed = 0
+            for item in sweeps:
+                self.assertEqual(item["status"], "ok")
+                self.assertIsNone(item["error"])
+                self.assertIsNotNone(item["entry_quote"])
+                out = int(item["entry_quote_out_amount"])
+                outputs.add(out)
+                self.assertEqual(
+                    item["target_ts"], int(row["entry_ts"]) + item["delay_ms"]
+                )
+                self.assertGreaterEqual(item["started_at_ms"], item["target_ts"] - 5)
+                self.assertGreaterEqual(item["observed_at_ms"], item["started_at_ms"])
+                self.assertGreaterEqual(item["observed_at_ms"], item["target_ts"])
+                self.assertEqual(
+                    item["observation_delay_ms"],
+                    max(0, item["observed_at_ms"] - item["target_ts"]),
+                )
+                self.assertGreaterEqual(item["started_at_ms"], previous_started)
+                self.assertGreaterEqual(item["observed_at_ms"], previous_observed)
+                previous_started = item["started_at_ms"]
+                previous_observed = item["observed_at_ms"]
+                self.assertEqual(len(item["attempts"]), 1)
+                self.assertEqual(item["attempts"][0]["status"], "ok")
+                self.assertAlmostEqual(
+                    item["entry_quote_output_ratio_vs_primary"],
+                    out / self.PRIMARY_OUT,
+                )
+                self.assertIsNotNone(item["execution_adjusted_pnl_estimate"])
+                self.assertIsNotNone(item["execution_expected_pnl_estimate"])
+                self.assertIsNotNone(item["exit_value_sol_estimate"])
+            self.assertEqual(len(outputs), 5)
+            self.assertNotIn(self.PRIMARY_OUT, outputs)
+            self.assertGreaterEqual(
+                row["model"]["quote_requests_used"], 6
+            )
+            summary = lane.execution_summary()["entry_delay_sweep"]
+            self.assertTrue(summary["enabled"])
+            self.assertEqual(
+                summary["intervals_ms"], [100, 250, 500, 750, 1_000]
+            )
+            for item in sweeps:
+                bucket = summary["by_delay_ms"][str(item["delay_ms"])]
+                self.assertEqual(bucket["observations"], 1)
+                self.assertEqual(bucket["statuses"], {"ok": 1})
+                self.assertEqual(bucket["execution_adjusted_estimate_count"], 1)
+                self.assertAlmostEqual(
+                    bucket["execution_adjusted_pnl_estimate_sol"],
+                    item["execution_adjusted_pnl_estimate"],
+                )
+                self.assertAlmostEqual(
+                    bucket["entry_quote_output_ratio_vs_primary_mean"],
+                    item["entry_quote_output_ratio_vs_primary"],
+                )
+
+    def test_entry_delay_sweep_default_off_fingerprint_and_primary_unchanged(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as off_tmp, tempfile.TemporaryDirectory() as on_tmp:
+            off_lane, off_row = self._run_closed_trade_async(off_tmp)
+            self.assertNotIn("entry_delay_sweep", off_row)
+            self.assertNotIn(
+                "entry_delay_sweep_enabled", off_row["model"]
+            )
+            self.assertNotIn(
+                "entry_delay_sweep", off_lane.execution_summary()
+            )
+            off_state = json.loads(
+                (Path(off_tmp) / "state.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn(
+                "execution_entry_delay_sweep", off_state
+            )
+            with mock.patch(
+                "stream_lane.execution_aware.ENTRY_DELAY_SWEEP_MS",
+                (5, 10, 15, 20, 25),
+            ), mock.patch(
+                "stream_lane.engine.ENTRY_DELAY_SWEEP_MS",
+                (5, 10, 15, 20, 25),
+                create=True,
+            ):
+                on_lane, on_row = self._run_closed_trade_async(
+                    on_tmp,
+                    config_overrides={
+                        "execution_entry_delay_sweep": True,
+                        "execution_quote_budget_per_trade": 9,
+                    },
+                )
+            self.assertEqual(len(on_row["entry_delay_sweep"]), 5)
+            self.assertEqual(
+                on_lane.strategy_config(), off_lane.strategy_config()
+            )
+            self.assertNotIn(
+                "execution_entry_delay_sweep",
+                on_lane.strategy_config(),
+            )
+            off_trade = dict(off_lane.trades[0])
+            on_trade = dict(on_lane.trades[0])
+            for key in ("entry_ts", "exit_ts", "trigger_ts"):
+                off_trade.pop(key, None)
+                on_trade.pop(key, None)
+            self.assertEqual(on_trade, off_trade)
+            self.assertAlmostEqual(
+                on_lane.balance_sol(), off_lane.balance_sol()
+            )
+            on_state = json.loads(
+                (Path(on_tmp) / "state.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(on_state["execution_entry_delay_sweep"])
+
+    def test_entry_delay_sweep_validation_and_cli_budget(self) -> None:
+        from stream_lane.execution_aware import ENTRY_DELAY_SWEEP_MS
+
+        self.assertEqual(ENTRY_DELAY_SWEEP_MS, (100, 250, 500, 750, 1_000))
+        args = build_parser().parse_args([])
+        self.assertFalse(args.execution_entry_delay_sweep)
+        env_args = build_parser(
+            {
+                "LANE_EXECUTION_AWARE_PAPER": "1",
+                "LANE_EXECUTION_ENTRY_DELAY_SWEEP": "1",
+                "LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE": "6",
+            }
+        ).parse_args([])
+        self.assertTrue(env_args.execution_entry_delay_sweep)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--execution-entry-delay-sweep",
+                        "--run-dir",
+                        tmp,
+                        "--no-notify",
+                        "--status-every-s",
+                        "0",
+                    ]
+                )
+            self.assertIn(
+                "requires --execution-aware-paper", str(raised.exception)
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as raised:
+                main(
+                    [
+                        "--execution-aware-paper",
+                        "--quote-checks",
+                        "--execution-entry-delay-sweep",
+                        "--execution-quote-budget-per-trade",
+                        "5",
+                        "--run-dir",
+                        tmp,
+                        "--no-notify",
+                        "--status-every-s",
+                        "0",
+                    ]
+                )
+            self.assertIn("quote-budget-per-trade >= 6", str(raised.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                StreamMigrateLane(
+                    LaneConfig(
+                        run_dir=Path(tmp),
+                        quote_checks=True,
+                        execution_entry_delay_sweep=True,
+                    ),
+                    {},
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                StreamMigrateLane(
+                    self._config(
+                        tmp,
+                        execution_entry_delay_sweep=True,
+                        execution_quote_budget_per_trade=5,
+                    ),
+                    {},
+                )
+
+    def test_entry_delay_sweep_respects_isolated_quote_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "stream_lane.execution_aware.ENTRY_DELAY_SWEEP_MS",
+            (20, 40, 60, 80, 100),
+        ), mock.patch(
+            "stream_lane.engine.ENTRY_DELAY_SWEEP_MS",
+            (20, 40, 60, 80, 100),
+            create=True,
+        ):
+            quotes = self._sweep_quotes(fail_entry_call=2)
+            lane, row = self._run_closed_trade_async(
+                tmp,
+                config_overrides={
+                    "execution_entry_delay_sweep": True,
+                    "execution_quote_budget_per_trade": 6,
+                    "execution_max_attempts": 2,
+                },
+                quotes=quotes,
+            )
+            self.assertEqual(row["entry_execution"]["status"], "ok")
+            self.assertEqual(len(row["entry_execution"]["attempts"]), 2)
+            self.assertEqual(row["entry_execution"]["attempts"][0]["status"], "quote_error")
+            statuses = [item["status"] for item in row["entry_delay_sweep"]]
+            self.assertEqual(
+                statuses,
+                ["ok", "ok", "ok", "ok", "quote_budget_exhausted"],
+            )
+            exhausted = row["entry_delay_sweep"][-1]
+            self.assertEqual(exhausted["error"], "quote_budget_exhausted")
+            self.assertIsNone(exhausted["entry_quote_out_amount"])
+            self.assertEqual(
+                exhausted["attempts"][0]["status"], "quote_budget_exhausted"
+            )
+            self.assertEqual(row["model"]["quote_requests_used"], 6)
+            # The primary trade still closed and its quoted PnL remained
+            # available from the primary path; only observer requests stopped
+            # at the isolated budget.
+            self.assertEqual(len(lane.trades), 1)
+            self.assertIsNotNone(row["quoted_pnl"])
+            self.assertIsNone(row["execution_adjusted_pnl"])
+
+    def test_entry_delay_sweep_restart_marks_missed_intervals_unavailable(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async def scenario() -> None:
+                lane = StreamMigrateLane(
+                    self._config(
+                        tmp,
+                        execution_entry_delay_sweep=True,
+                        execution_quote_budget_per_trade=9,
+                    ),
+                    {},
+                )
+                lane.quotes = self._sweep_quotes()
+                base = int(time.time() * 1000)
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=0,
+                ), mock.patch.object(
+                    lane, "_schedule_execution_entry", return_value=None
+                ):
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                state = json.loads(
+                    (Path(tmp) / "state.json").read_text(encoding="utf-8")
+                )
+                entry = next(iter(state["execution_entries"].values()))
+                self.assertEqual(len(entry["delay_sweep"]), 5)
+                self.assertTrue(
+                    all(item["status"] == "pending" for item in entry["delay_sweep"])
+                )
+
+            asyncio.run(scenario())
+            restored = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_entry_delay_sweep=True,
+                    execution_quote_budget_per_trade=9,
+                ),
+                {},
+            )
+            restored_quotes = self._sweep_quotes()
+            restored.quotes = restored_quotes
+            resume_now = int(time.time() * 1000) + 2_000
+
+            async def resume() -> None:
+                restored.load_state(now_ms=resume_now)
+                restored._resume_execution_paper(now_ms=resume_now)
+                await self._drain(restored)
+                key = next(iter(restored._execution_entries))
+                record = restored._execution_entries[key]
+                self.assertEqual(
+                    record["status"],
+                    "entry_observation_unavailable_after_restart",
+                )
+                for item in record["delay_sweep"]:
+                    self.assertEqual(
+                        item["status"],
+                        "entry_delay_unavailable_after_restart",
+                    )
+                    self.assertEqual(
+                        item["error"], "target_ts_passed_before_restart"
+                    )
+                    self.assertIsNone(item["entry_quote"])
+                self.assertEqual(restored_quotes.entry_calls, 0)
+
+            asyncio.run(resume())
+
+    def test_entry_delay_sweep_partial_restart_only_fetches_future_intervals(
+        self,
+    ) -> None:
+        intervals = (100, 200, 300, 400, 500)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "stream_lane.execution_aware.ENTRY_DELAY_SWEEP_MS", intervals
+        ), mock.patch(
+            "stream_lane.engine.ENTRY_DELAY_SWEEP_MS",
+            intervals,
+            create=True,
+        ):
+            async def scenario() -> int:
+                lane = StreamMigrateLane(
+                    self._config(
+                        tmp,
+                        execution_entry_delay_sweep=True,
+                        execution_quote_budget_per_trade=9,
+                    ),
+                    {},
+                )
+                lane.quotes = self._sweep_quotes()
+                base = int(time.time() * 1000)
+                with mock.patch(
+                    "stream_lane.execution_aware.sample_entry_latency_ms",
+                    return_value=0,
+                ), mock.patch.object(
+                    lane, "_schedule_execution_entry", return_value=None
+                ):
+                    lane.handle_raw(json.dumps(migrate(timestamp=base)))
+                    lane.handle_raw(
+                        json.dumps(buy(base + 100, 1e-6, notional=0.1))
+                    )
+                    for _ in range(100):
+                        if "MINT" in lane.positions:
+                            break
+                        await asyncio.sleep(0)
+                state = json.loads(
+                    (Path(tmp) / "state.json").read_text(encoding="utf-8")
+                )
+                entry = next(iter(state["execution_entries"].values()))
+                return int(entry["entry_ts"])
+
+            entry_ts = asyncio.run(scenario())
+            restored = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_entry_delay_sweep=True,
+                    execution_quote_budget_per_trade=9,
+                ),
+                {},
+            )
+            restored_quotes = self._sweep_quotes()
+            restored.quotes = restored_quotes
+            # 100 and 200 ms targets passed during downtime; 300/400/500 did
+            # not and remain eligible for their own time-aligned quote.
+            resume_now = entry_ts + 250
+
+            async def resume() -> None:
+                restored.load_state(now_ms=resume_now)
+                restored._resume_execution_paper(now_ms=resume_now)
+                await self._drain(restored)
+                key = next(iter(restored._execution_entries))
+                record = restored._execution_entries[key]
+                self.assertEqual(
+                    record["status"],
+                    "entry_observation_unavailable_after_restart",
+                )
+                statuses = {
+                    item["delay_ms"]: item for item in record["delay_sweep"]
+                }
+                for delay in (100, 200):
+                    self.assertEqual(
+                        statuses[delay]["status"],
+                        "entry_delay_unavailable_after_restart",
+                    )
+                    self.assertIsNone(statuses[delay]["entry_quote"])
+                for delay in (300, 400, 500):
+                    self.assertEqual(statuses[delay]["status"], "ok")
+                    self.assertGreaterEqual(
+                        statuses[delay]["observed_at_ms"],
+                        statuses[delay]["target_ts"],
+                    )
+                    self.assertIsNotNone(statuses[delay]["entry_quote"])
+                # Only the three future intervals made a quote request.
+                self.assertEqual(restored_quotes.entry_calls, 3)
+
+            asyncio.run(resume())
+
 
 if __name__ == "__main__":
     unittest.main()

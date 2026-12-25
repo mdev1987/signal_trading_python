@@ -664,6 +664,23 @@ class PersistenceMixin:
                     "existing state was not produced by this observation "
                     "mode"
                 )
+            state_delay_sweep = (
+                payload.get("execution_entry_delay_sweep") is True
+            )
+            if (
+                bool(self.config.execution_entry_delay_sweep)
+                != state_delay_sweep
+            ):
+                raise SystemExit(
+                    "--execution-entry-delay-sweep setting changed for this "
+                    "run directory; use a fresh --run-dir (state was "
+                    + (
+                        "produced with the delay sweep"
+                        if state_delay_sweep
+                        else "not produced with the delay sweep"
+                    )
+                    + ")"
+                )
             raw_entries = payload.get("execution_entries")
             if isinstance(raw_entries, dict):
                 for entry_key, entry in raw_entries.items():
@@ -876,6 +893,8 @@ class PersistenceMixin:
         }
         if self.config.execution_aware_paper:
             payload["execution_aware_paper"] = True
+            if self.config.execution_entry_delay_sweep:
+                payload["execution_entry_delay_sweep"] = True
             if self._execution_entries:
                 payload["execution_entries"] = dict(self._execution_entries)
             if self._execution_pending:

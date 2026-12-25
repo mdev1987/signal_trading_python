@@ -59,6 +59,20 @@ class StreamMigrateLane(
                 raise ValueError(
                     "execution-aware paper mode requires quote_checks"
                 )
+        if config.execution_entry_delay_sweep:
+            if not config.execution_aware_paper:
+                raise ValueError(
+                    "execution entry-delay sweep requires "
+                    "execution_aware_paper"
+                )
+            from .execution_aware import ENTRY_DELAY_SWEEP_MS
+
+            minimum_budget = len(ENTRY_DELAY_SWEEP_MS) + 1
+            if config.execution_quote_budget_per_trade < minimum_budget:
+                raise ValueError(
+                    "execution entry-delay sweep requires "
+                    f"execution_quote_budget_per_trade >= {minimum_budget}"
+                )
         self.config = config
         self.env = env
         self.pending: dict[str, PendingEntry] = {}

@@ -118,6 +118,7 @@ from stream_lane.models import LaneConfig, PendingEntry, Position
 # Lane
 # ---------------------------------------------------------------------------
 from stream_lane.engine import StreamMigrateLane
+from stream_lane.execution_aware import ENTRY_DELAY_SWEEP_MS
 
 
 
@@ -301,6 +302,17 @@ def build_parser(
             "execution.jsonl using actual Jupiter quotes, sampled live entry "
             "latency, executable slippage thresholds and live-style fees; "
             "never changes primary paper entries/exits/balance"
+        ),
+    )
+    parser.add_argument(
+        "--execution-entry-delay-sweep",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "paper-only additive entry-delay sensitivity sweep: capture a "
+            "distinct actual Jupiter buy quote at 100, 250, 500, 750 and 1000 "
+            "ms after entry_ts, in addition to the main sampled-latency "
+            "observation; requires --execution-aware-paper and a fresh run dir"
         ),
     )
     parser.add_argument(
@@ -631,6 +643,7 @@ def lane_config_from_args(args: argparse.Namespace) -> LaneConfig:
         quote_max_slippage_bps=args.quote_max_slippage_bps,
         quote_timeout_s=args.quote_timeout_s,
         execution_aware_paper=args.execution_aware_paper,
+        execution_entry_delay_sweep=args.execution_entry_delay_sweep,
         execution_latency_seed=args.execution_latency_seed,
         execution_priority_fee_lamports=(
             args.execution_priority_fee_lamports
@@ -721,6 +734,10 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.entry_quote_not_ready_retries < 0:
         raise SystemExit("--entry-quote-not-ready-retries must be >= 0")
+    if args.execution_entry_delay_sweep and not args.execution_aware_paper:
+        raise SystemExit(
+            "--execution-entry-delay-sweep requires --execution-aware-paper"
+        )
     if args.execution_aware_paper:
         if args.mode == "live":
             raise SystemExit(
@@ -763,6 +780,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(
                 "--execution-observer-queue-timeout-s must be >= 0"
             )
+        if args.execution_entry_delay_sweep:
+            minimum_budget = len(ENTRY_DELAY_SWEEP_MS) + 1
+            if args.execution_quote_budget_per_trade < minimum_budget:
+                raise SystemExit(
+                    "--execution-entry-delay-sweep requires "
+                    f"--execution-quote-budget-per-trade >= {minimum_budget} "
+                    "(one main sampled quote plus one request per sweep "
+                    "interval)"
+                )
     if args.mode == "live" and args.notional_sol > args.live_max_notional_sol:
         raise SystemExit(
             f"--notional-sol {args.notional_sol:g} exceeds the live cap "

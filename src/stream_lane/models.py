@@ -73,6 +73,10 @@ class LaneConfig:
     # required) each closed trade gets mark/quoted/execution-adjusted PnL in
     # execution.jsonl.
     execution_aware_paper: bool = False
+    # Optional additive entry-delay sensitivity sweep: at each interval in
+    # ENTRY_DELAY_SWEEP_MS capture a distinct actual Jupiter buy quote, without
+    # changing the main sampled-latency observation or any primary path.
+    execution_entry_delay_sweep: bool = False
     execution_latency_seed: int = 0
     execution_priority_fee_lamports: int = 2_000
     execution_jito_tip_lamports: int = 10_000

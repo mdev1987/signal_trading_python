@@ -318,9 +318,39 @@ failure is visible separately even when the conservative path succeeded),
 statuses together with aggregate PnL; incomplete observations are not silently
 treated as fills.
 
+### Entry-delay sensitivity sweep (optional, off by default)
+
+The single sampled live entry delay is insufficient to separate entry latency
+from execution-path cost. Add `--execution-entry-delay-sweep`
+(`LANE_EXECUTION_ENTRY_DELAY_SWEEP=1`) to capture five **distinct** actual
+Jupiter buy quotes at **100, 250, 500, 750 and 1000 ms after `entry_ts`** in
+addition to the main sampled-latency observation. It is additive, default off,
+paper-only, requires `--execution-aware-paper` / `--quote-checks`, and requires
+a fresh `--run-dir` (the flag cannot be changed on an existing state). It can
+never change primary paper entries, exits, marks, skips, balance, trades,
+quotes or strategy fingerprint.
+
+Each interval record is stored in the trade row under `entry_delay_sweep`
+with `delay_ms`, `target_ts`, `started_at_ms`, `observed_at_ms`,
+`observation_delay_ms`, quote audit, output/threshold, fees, attempts and
+status. Each interval waits for its own target time and makes one separate
+observer quote request (`max_attempts=1`, pinned observer slippage, same
+observer semaphore/deferral/budget as the existing observer); no quote is
+reused between intervals. Intervals run as independent tasks so a higher
+`LANE_EXECUTION_MAX_CONCURRENT_QUOTES` can capture overlapping intervals. A
+target whose time passed during a restart is marked
+`entry_delay_unavailable_after_restart` with no substitute quote; only future
+intervals resume. `summary.json["execution_aware"]["entry_delay_sweep"]`
+reports per-delay observation/status counts, mean output ratio versus primary,
+and estimate counts/sums under `by_delay_ms` (estimates scale the primary/main
+exit quote price by the interval entry output and are labeled estimates).
+The sweep requires `LANE_EXECUTION_QUOTE_BUDGET_PER_TRADE >= 6`; for default
+retry headroom use `>= 5 + 3 * LANE_EXECUTION_MAX_ATTEMPTS` (14 with defaults).
+Budget exhaustion is recorded per interval as `quote_budget_exhausted`.
+
 Useful environment flags (all off/neutral by default in `.env.example`):
-`LANE_EXECUTION_AWARE_PAPER`, `LANE_EXECUTION_LATENCY_SEED`,
-`LANE_EXECUTION_PRIORITY_FEE_LAMPORTS` (2000),
+`LANE_EXECUTION_AWARE_PAPER`, `LANE_EXECUTION_ENTRY_DELAY_SWEEP`,
+`LANE_EXECUTION_LATENCY_SEED`, `LANE_EXECUTION_PRIORITY_FEE_LAMPORTS` (2000),
 `LANE_EXECUTION_JITO_TIP_LAMPORTS` (10000),
 `LANE_EXECUTION_FAILURE_PROBABILITY` (0),
 `LANE_EXECUTION_MAX_ATTEMPTS` (3),
@@ -334,6 +364,37 @@ run directory
 for each validation run; do not reuse or edit old canary/paper run directories.
 Enabling execution-aware mode on a directory whose `state.json` was written by
 the normal paper lane is refused (`fresh --run-dir` required).
+
+### Entry execution path benchmark (read-first, no signing/broadcast by default)
+
+`src/paper_bot/entry_paths.py` independently measures the three entry paths
+without changing the live lane:
+
+- `jupiter_order_execute` — Jupiter `/order` quote + unsigned transaction,
+  local signing, Jupiter `/execute`.
+- `pumpapi_local_transaction` — PumpAPI local unsigned transaction
+  (`publicKey` only; no `privateKey`/`apiKey`), local signing, direct RPC
+  `sendTransaction` + status polling.
+- `local_signing_jito_rpcfast_beam` — PumpAPI local unsigned transaction,
+  local signing, Jito `sendBundle` or RPC Fast Beam `sendTransaction` + RPC
+  status polling.
+
+Every result records the ten requested timestamps
+(`signal_received_ms`, `quote_started_ms`, `quote_completed_ms`,
+`transaction_built_ms`, `sign_completed_ms`, `broadcast_started_ms`,
+`rpc_accepted_ms`, `transaction_processed_ms`, `transaction_confirmed_ms`,
+`actual_fill_ms`) and derived latencies; co-observed stages are noted in
+`stage_notes`. Default `--stage quote` never signs or broadcasts;
+`--stage sign` signs locally only; `--stage broadcast` requires both
+`--approve-live-broadcast` and `LIVE_TRADING_ENABLED=1`, plus
+`--beam-provider-tip-verified` for RPC Fast Beam. Notional is hard-capped by
+`--max-notional-sol` (default 0.04 SOL). Config reprs, results and sanitized
+errors exclude API keys, URLs and private keys.
+
+```bash
+PYTHONPATH=src .venv/bin/python -m paper_bot.entry_paths \
+  --env-file .env --mint <MINT> --path jupiter_order_execute --stage quote
+```
 
 ## Run live (opt-in twice)
 

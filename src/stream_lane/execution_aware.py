@@ -94,6 +94,13 @@ OBSERVED_LIVE_EXIT_LATENCY_MS: tuple[int, ...] = (
 ENTRY_OBSERVATION_UNAVAILABLE_AFTER_RESTART = (
     "entry_observation_unavailable_after_restart"
 )
+# Optional entry-delay sensitivity sweep. Each interval is a distinct actual
+# Jupiter buy quote scheduled from the paper entry timestamp, never a reused
+# quote from another delay. Off unless LANE_EXECUTION_ENTRY_DELAY_SWEEP=1.
+ENTRY_DELAY_SWEEP_MS: tuple[int, ...] = (100, 250, 500, 750, 1_000)
+ENTRY_DELAY_SWEEP_UNAVAILABLE_AFTER_RESTART = (
+    "entry_delay_unavailable_after_restart"
+)
 EXIT_OBSERVATION_UNAVAILABLE_AFTER_RESTART = (
     "exit_observation_unavailable_after_restart"
 )
@@ -576,6 +583,133 @@ class ExecutionAwareMixin:
             }
         )
 
+    def _execution_entry_delay_sweep_enabled(self) -> bool:
+        """True only when the paper-only entry-delay sweep is enabled."""
+        return bool(
+            getattr(self.config, "execution_entry_delay_sweep", False)
+            and self._execution_aware_enabled()
+        )
+
+    @staticmethod
+    def _entry_delay_sweep_records(entry_ts: int) -> list[dict[str, Any]]:
+        """Build fresh pending per-interval records for one entry sweep."""
+        entry_ts = int(entry_ts)
+        return [
+            {
+                "delay_ms": int(delay_ms),
+                "target_ts": entry_ts + int(delay_ms),
+                "status": "pending",
+                "started_at_ms": None,
+                "observed_at_ms": None,
+                "observation_delay_ms": None,
+                "entry_quote": None,
+                "entry_quote_out_amount": None,
+                "exec_out_amount": None,
+                "effective_slippage_bps": None,
+                "entry_fee_components": None,
+                "entry_fee_sol": 0.0,
+                "attempts": [],
+                "error": None,
+                "updated_at": int(time.time() * 1000),
+            }
+            for delay_ms in ENTRY_DELAY_SWEEP_MS
+        ]
+
+    def _ensure_entry_delay_sweep(
+        self, record: dict[str, Any], *, now_ms: int | None = None
+    ) -> bool:
+        """Initialize/complete the configured delay records on one entry."""
+        if not self._execution_entry_delay_sweep_enabled():
+            return False
+        changed = False
+        items = record.get("delay_sweep")
+        if not isinstance(items, list):
+            items = []
+            record["delay_sweep"] = items
+            changed = True
+        existing: dict[int, dict[str, Any]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                delay = int(item.get("delay_ms"))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            existing[delay] = item
+        entry_ts = int(record.get("entry_ts") or 0)
+        for delay_ms in ENTRY_DELAY_SWEEP_MS:
+            if int(delay_ms) in existing:
+                item = existing[int(delay_ms)]
+            else:
+                item = {
+                    "delay_ms": int(delay_ms),
+                    "target_ts": entry_ts + int(delay_ms),
+                    "status": "pending",
+                    "started_at_ms": None,
+                    "observed_at_ms": None,
+                    "observation_delay_ms": None,
+                    "entry_quote": None,
+                    "entry_quote_out_amount": None,
+                    "exec_out_amount": None,
+                    "effective_slippage_bps": None,
+                    "entry_fee_components": None,
+                    "entry_fee_sol": 0.0,
+                    "attempts": [],
+                    "error": None,
+                    "updated_at": int(time.time() * 1000),
+                }
+                items.append(item)
+                changed = True
+            if item.get("target_ts") is None:
+                item["target_ts"] = entry_ts + int(delay_ms)
+                changed = True
+        items.sort(key=lambda item: int(item.get("delay_ms") or 0))
+        return changed
+
+    @staticmethod
+    def _entry_delay_sweep_has_pending(record: dict[str, Any] | None) -> bool:
+        """True when an entry still has an uncaptured sweep interval."""
+        if not isinstance(record, dict):
+            return False
+        items = record.get("delay_sweep")
+        if not isinstance(items, list):
+            return False
+        return any(
+            isinstance(item, dict) and item.get("status") == "pending"
+            for item in items
+        )
+
+    def _mark_missed_entry_delay_sweep_after_restart(
+        self, record: dict[str, Any], now_ms: int
+    ) -> bool:
+        """Mark sweep intervals whose target passed during downtime."""
+        if not self._execution_entry_delay_sweep_enabled():
+            return False
+        changed = self._ensure_entry_delay_sweep(record)
+        now_ms = int(now_ms)
+        for item in record.get("delay_sweep") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") != "pending":
+                continue
+            target_ts = int(
+                item.get("target_ts")
+                or int(record.get("entry_ts") or 0)
+                + int(item.get("delay_ms") or 0)
+            )
+            if now_ms >= target_ts:
+                item.update(
+                    {
+                        "status": ENTRY_DELAY_SWEEP_UNAVAILABLE_AFTER_RESTART,
+                        "observed_at_ms": None,
+                        "observation_delay_ms": None,
+                        "error": "target_ts_passed_before_restart",
+                        "updated_at": now_ms,
+                    }
+                )
+                changed = True
+        return changed
+
     def _prepare_execution_entry(self, position: Any) -> bool:
         """Register the planned entry-latency observation before persistence."""
         if not self._execution_aware_enabled():
@@ -588,7 +722,7 @@ class ExecutionAwareMixin:
             int(position.entry_ts),
             seed=self.config.execution_latency_seed,
         )
-        self._execution_entries[key] = {
+        record = {
             "status": "pending",
             "key": key,
             "mint": position.mint,
@@ -601,6 +735,8 @@ class ExecutionAwareMixin:
             "entry_fee_sol": 0.0,
             "created_at": int(time.time() * 1000),
         }
+        self._ensure_entry_delay_sweep(record)
+        self._execution_entries[key] = record
         return True
 
     def _spawn_execution_entry(
@@ -639,7 +775,10 @@ class ExecutionAwareMixin:
             return
         key = self._execution_key(position.mint, position.entry_ts)
         record = self._execution_entries.get(key)
-        if not record or record.get("status") != "pending":
+        if not record or (
+            record.get("status") != "pending"
+            and not self._entry_delay_sweep_has_pending(record)
+        ):
             return
         snapshot = {
             "mint": position.mint,
@@ -657,7 +796,11 @@ class ExecutionAwareMixin:
         """Schedule an entry observation from a pending close job if missing."""
         key = str(job["key"])
         record = self._execution_entries.get(key)
-        if record is not None and record.get("status") != "pending":
+        if (
+            record is not None
+            and record.get("status") != "pending"
+            and not self._entry_delay_sweep_has_pending(record)
+        ):
             return
         if record is None:
             latency_ms = sample_entry_latency_ms(
@@ -679,6 +822,8 @@ class ExecutionAwareMixin:
                 "entry_fee_sol": 0.0,
                 "created_at": now_ms,
             }
+            self._ensure_entry_delay_sweep(record)
+            self._mark_missed_entry_delay_sweep_after_restart(record, now_ms)
             if now_ms >= int(record["target_ts"]):
                 # The historical entry window passed before any observation
                 # was captured. Never substitute a current quote for it.
@@ -687,7 +832,10 @@ class ExecutionAwareMixin:
                 )
             self._execution_entries[key] = record
         if (
-            record.get("status") != "pending"
+            (
+                record.get("status") != "pending"
+                and not self._entry_delay_sweep_has_pending(record)
+            )
             or key in self._execution_entry_tasks
         ):
             return
@@ -710,7 +858,7 @@ class ExecutionAwareMixin:
         return f"{reason}: {exc}" if str(exc) else str(reason)
 
     async def _execution_entry_observer(self, snapshot: dict[str, Any]) -> None:
-        """Wait the sampled live delay then fetch an actual Jupiter entry quote."""
+        """Run the main sampled entry observation and optional delay sweep."""
         key = self._execution_key(snapshot["mint"], snapshot["entry_ts"])
         record = self._execution_entries.get(key)
         if record is None:
@@ -732,7 +880,240 @@ class ExecutionAwareMixin:
             record["target_ts"] = int(record["entry_ts"]) + int(
                 record["latency_ms"]
             )
+            self._ensure_entry_delay_sweep(record)
             self._execution_entries[key] = record
+        elif self._ensure_entry_delay_sweep(record):
+            self.persist_state()
+        try:
+            tasks: list[asyncio.Task[None]] = []
+            if record.get("status") == "pending":
+                tasks.append(
+                    asyncio.create_task(
+                        self._observe_entry_main(key, record, snapshot)
+                    )
+                )
+            if (
+                self._execution_entry_delay_sweep_enabled()
+                and self._entry_delay_sweep_has_pending(record)
+            ):
+                tasks.append(
+                    asyncio.create_task(
+                        self._observe_entry_delay_sweep(key, record, snapshot)
+                    )
+                )
+            if tasks:
+                await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - observer must never kill lane
+            LOGGER.error(
+                "execution-aware entry observer failed for %s: %s: %s",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+
+    async def _observe_entry_delay_sweep(
+        self, key: str, record: dict[str, Any], snapshot: dict[str, Any]
+    ) -> None:
+        """Capture one distinct actual Jupiter buy quote at each sweep delay.
+
+        Each interval is scheduled from the paper entry timestamp using its
+        own observer quote request, so a quote captured for one interval is
+        never reused for another. Each pending interval waits for its own
+        target time concurrently and competes for the observer quote
+        semaphore/budget independently, so higher observer concurrency can
+        capture overlapping intervals without serializing one behind another.
+        A missed interval after a restart is marked unavailable by
+        ``_resume_execution_paper`` instead of being fetched later with a
+        current quote.
+        """
+        if not self._execution_entry_delay_sweep_enabled():
+            return
+        try:
+            self._ensure_entry_delay_sweep(record)
+            pending_items = [
+                item
+                for item in (record.get("delay_sweep") or [])
+                if isinstance(item, dict) and item.get("status") == "pending"
+            ]
+            if not pending_items:
+                return
+            tasks = [
+                asyncio.create_task(
+                    self._observe_entry_delay_interval(
+                        key, record, snapshot, item
+                    )
+                )
+                for item in pending_items
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - observer must never kill lane
+            LOGGER.error(
+                "execution-aware entry delay sweep failed for %s: %s: %s",
+                key,
+                type(exc).__name__,
+                exc,
+            )
+
+    async def _observe_entry_delay_interval(
+        self,
+        key: str,
+        record: dict[str, Any],
+        snapshot: dict[str, Any],
+        item: dict[str, Any],
+    ) -> None:
+        """Wait until one interval target and capture one actual buy quote."""
+        try:
+            mint = str(record.get("mint") or snapshot["mint"])
+            notional = float(
+                record.get("notional_sol") or snapshot["notional_sol"]
+            )
+            entry_ts = int(record.get("entry_ts") or snapshot["entry_ts"])
+            delay_ms = int(item.get("delay_ms") or 0)
+            target_ts = int(item.get("target_ts") or entry_ts + delay_ms)
+            quote_kwargs = self._execution_observer_quote_kwargs()
+            priority = int(self.config.execution_priority_fee_lamports)
+            tip = int(self.config.execution_jito_tip_lamports)
+            remaining_ms = target_ts - int(time.time() * 1000)
+            # Preserve target-time alignment for modest clock skew in event
+            # timestamps, while bounding a pathological future timestamp so a
+            # sweep task can never hold an entry observer open indefinitely.
+            remaining_ms = min(remaining_ms, max(0, delay_ms) + 1_000)
+            if remaining_ms > 0:
+                await asyncio.sleep(remaining_ms / 1000.0)
+            started_at_ms = int(time.time() * 1000)
+            started = time.monotonic()
+            queue_wait_ms: float | None = None
+            attempts: list[dict[str, Any]] = []
+            status = "quote_error"
+            error: str | None = None
+            quote: Any | None = None
+            out_amount: int | None = None
+            threshold: int | None = None
+            effective_bps: float | None = None
+            fee: dict[str, Any] | None = None
+            try:
+                quote, queue_wait_ms = await self._execution_quote_request(
+                    key=key,
+                    phase=f"entry_delay_{delay_ms}",
+                    factory=lambda: self.quotes.entry_quote(
+                        mint, notional, None, **quote_kwargs
+                    ),
+                    timeout_s=self.config.quote_timeout_s + 2.0,
+                )
+            except ExecutionQuoteDeferred as exc:
+                status = exc.reason
+                error = exc.reason
+                attempts.append(
+                    {
+                        "attempt": 1,
+                        "status": status,
+                        "error": error,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                        "queue_wait_ms": queue_wait_ms,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - recorded failure
+                status = "quote_error"
+                error = self._quote_error_text(exc)
+                attempts.append(
+                    {
+                        "attempt": 1,
+                        "status": status,
+                        "error": error,
+                        "ms": round((time.monotonic() - started) * 1000, 1),
+                        "queue_wait_ms": queue_wait_ms,
+                    }
+                )
+            else:
+                ms = round((time.monotonic() - started) * 1000, 1)
+                if not is_actual_jupiter_quote(quote):
+                    status = "quote_error"
+                    error = "quote_not_jupiter"
+                else:
+                    out_amount = quote_out_amount(quote)
+                    if out_amount is None:
+                        status = "quote_error"
+                        error = "quote_missing_out_amount"
+                    else:
+                        threshold, effective_bps = quote_threshold_out_amount(
+                            quote,
+                            override_slippage_bps=(
+                                self.config.execution_slippage_bps or None
+                            ),
+                        )
+                        if threshold is None or threshold <= 0:
+                            status = "quote_error"
+                            error = "quote_threshold_zero"
+                        else:
+                            status = "ok"
+                            fee = tx_fee_components(
+                                priority, tip, landed=True
+                            )
+                attempts.append(
+                    {
+                        "attempt": 1,
+                        "status": "ok" if status == "ok" else "quote_error",
+                        "error": error,
+                        "ms": ms,
+                        "queue_wait_ms": queue_wait_ms,
+                    }
+                )
+            observed_at_ms = int(time.time() * 1000)
+            item.update(
+                {
+                    "status": status,
+                    "started_at_ms": started_at_ms,
+                    "observed_at_ms": observed_at_ms,
+                    "observation_delay_ms": max(0, observed_at_ms - target_ts),
+                    "entry_quote": (
+                        quote_audit(quote)
+                        if quote is not None and is_actual_jupiter_quote(quote)
+                        else None
+                    ),
+                    "entry_quote_out_amount": (
+                        int(out_amount) if out_amount is not None else None
+                    ),
+                    "exec_out_amount": (
+                        int(threshold) if threshold is not None else None
+                    ),
+                    "effective_slippage_bps": effective_bps,
+                    "entry_fee_components": fee,
+                    "entry_fee_sol": (
+                        float(fee["total_fee_sol"]) if fee is not None else 0.0
+                    ),
+                    "attempts": attempts,
+                    "error": error,
+                    "updated_at": observed_at_ms,
+                }
+            )
+            self._execution_entries[key] = record
+            self.persist_state()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one interval must not kill lane
+            LOGGER.error(
+                "execution-aware entry delay interval %s failed for %s: %s: %s",
+                item.get("delay_ms"),
+                key,
+                type(exc).__name__,
+                exc,
+            )
+
+    async def _observe_entry_main(
+        self, key: str, record: dict[str, Any], snapshot: dict[str, Any]
+    ) -> None:
+        """Wait the sampled live delay then fetch an actual Jupiter entry quote."""
         try:
             latency_ms = int(record.get("latency_ms") or 0)
             target_ts = int(
@@ -987,6 +1368,7 @@ class ExecutionAwareMixin:
                 type(exc).__name__,
                 exc,
             )
+
 
     def _register_execution_close(
         self, position: Any, trade: dict[str, Any]
@@ -1954,6 +2336,165 @@ class ExecutionAwareMixin:
             executed["expected_pnl_sol"] = expected_executed.get("pnl_sol")
             executed["expected_return"] = expected_executed.get("return")
 
+            sweep_enabled = self._execution_entry_delay_sweep_enabled()
+            raw_sweep = entry.get("delay_sweep")
+            delay_sweep_rows: list[dict[str, Any]] | None = None
+            if sweep_enabled or isinstance(raw_sweep, list):
+                self._ensure_entry_delay_sweep(entry)
+                self._mark_missed_entry_delay_sweep_after_restart(
+                    entry, int(time.time() * 1000)
+                )
+                exit_per_exec_token: float | None = None
+                exit_fee_for_sweep: float | None = None
+                if (
+                    entry_status == "ok"
+                    and exec_amount
+                    and int(exec_amount) > 0
+                    and eres is not None
+                    and eres.get("ok")
+                ):
+                    exit_per_exec_token = (
+                        float(eres.get("threshold_out_amount") or 0)
+                        / LAMPORTS_PER_SOL
+                        / float(exec_amount)
+                    )
+                    exit_fee_for_sweep = float(
+                        eres.get("total_fee_sol") or 0.0
+                    )
+                expected_exit_per_token: float | None = None
+                expected_exit_fee_for_sweep: float | None = None
+                if (
+                    entry_status == "ok"
+                    and expected_amount
+                    and int(expected_amount) > 0
+                    and xres is not None
+                    and xres.get("ok")
+                ):
+                    expected_exit_per_token = (
+                        float(xres.get("out_amount") or 0)
+                        / LAMPORTS_PER_SOL
+                        / float(expected_amount)
+                    )
+                    expected_exit_fee_for_sweep = float(
+                        xres.get("total_fee_sol") or 0.0
+                    )
+                main_obs_out = entry.get("entry_quote_out_amount")
+                delay_sweep_rows = []
+                for item in entry.get("delay_sweep") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    sweep_row = {
+                        "delay_ms": item.get("delay_ms"),
+                        "target_ts": item.get("target_ts"),
+                        "status": item.get("status"),
+                        "started_at_ms": item.get("started_at_ms"),
+                        "observed_at_ms": item.get("observed_at_ms"),
+                        "observation_delay_ms": item.get(
+                            "observation_delay_ms"
+                        ),
+                        "entry_quote_out_amount": item.get(
+                            "entry_quote_out_amount"
+                        ),
+                        "exec_out_amount": item.get("exec_out_amount"),
+                        "effective_slippage_bps": item.get(
+                            "effective_slippage_bps"
+                        ),
+                        "entry_fee_sol": float(
+                            item.get("entry_fee_sol") or 0.0
+                        ),
+                        "attempts": item.get("attempts") or [],
+                        "error": item.get("error"),
+                        "entry_quote": item.get("entry_quote"),
+                    }
+                    out_amount = item.get("entry_quote_out_amount")
+                    threshold_out = item.get("exec_out_amount")
+                    try:
+                        sweep_row[
+                            "entry_quote_output_ratio_vs_primary"
+                        ] = (
+                            float(out_amount) / float(primary_amount)
+                            if out_amount is not None
+                            and primary_amount
+                            and int(primary_amount) > 0
+                            else None
+                        )
+                        sweep_row[
+                            "entry_quote_output_ratio_vs_main_observation"
+                        ] = (
+                            float(out_amount) / float(main_obs_out)
+                            if out_amount is not None
+                            and main_obs_out
+                            and int(main_obs_out) > 0
+                            else None
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        sweep_row[
+                            "entry_quote_output_ratio_vs_primary"
+                        ] = None
+                        sweep_row[
+                            "entry_quote_output_ratio_vs_main_observation"
+                        ] = None
+                    sweep_ok = (
+                        item.get("status") == "ok"
+                        and threshold_out is not None
+                        and int(threshold_out) > 0
+                    )
+                    if sweep_ok and exit_per_exec_token is not None:
+                        sweep_exit_value = (
+                            float(threshold_out) * exit_per_exec_token
+                        )
+                        _, estimate_pnl = execution_adjusted_return_pnl(
+                            notional_sol=notional,
+                            entry_fee_sol=sweep_row["entry_fee_sol"],
+                            exit_value_sol=sweep_exit_value,
+                            exit_fee_sol=float(exit_fee_for_sweep or 0.0),
+                        )
+                        sweep_row["exit_value_sol_estimate"] = (
+                            sweep_exit_value
+                        )
+                        sweep_row["execution_adjusted_pnl_estimate"] = (
+                            estimate_pnl
+                        )
+                    else:
+                        sweep_row["exit_value_sol_estimate"] = None
+                        sweep_row["execution_adjusted_pnl_estimate"] = None
+                    if (
+                        sweep_ok
+                        and out_amount is not None
+                        and int(out_amount) > 0
+                        and expected_exit_per_token is not None
+                    ):
+                        expected_exit_value = (
+                            float(out_amount) * expected_exit_per_token
+                        )
+                        _, expected_estimate_pnl = (
+                            execution_adjusted_return_pnl(
+                                notional_sol=notional,
+                                entry_fee_sol=sweep_row["entry_fee_sol"],
+                                exit_value_sol=expected_exit_value,
+                                exit_fee_sol=float(
+                                    expected_exit_fee_for_sweep or 0.0
+                                ),
+                            )
+                        )
+                        sweep_row["expected_exit_value_sol_estimate"] = (
+                            expected_exit_value
+                        )
+                        sweep_row["execution_expected_pnl_estimate"] = (
+                            expected_estimate_pnl
+                        )
+                    else:
+                        sweep_row[
+                            "expected_exit_value_sol_estimate"
+                        ] = None
+                        sweep_row[
+                            "execution_expected_pnl_estimate"
+                        ] = None
+                    sweep_row["estimate_basis"] = (
+                        "exit_quote_price_scaled_by_entry_quote_output"
+                    )
+                    delay_sweep_rows.append(sweep_row)
+
             row = {
                 "kind": "execution_trade",
                 "key": key,
@@ -2079,6 +2620,15 @@ class ExecutionAwareMixin:
                 },
                 "recorded_at": int(time.time() * 1000),
             }
+            if sweep_enabled:
+                row["entry_delay_sweep"] = delay_sweep_rows or []
+                row["model"]["entry_delay_sweep_enabled"] = True
+                row["model"]["entry_delay_sweep_ms"] = list(
+                    ENTRY_DELAY_SWEEP_MS
+                )
+                row["model"][
+                    "entry_delay_sweep_missed_after_restart_policy"
+                ] = "mark_unavailable_never_substitute"
             if not self._is_execution_row_seen(row):
                 append_jsonl(self.execution_trades_path, row, durable=True)
                 self._remember_execution_row(row)
@@ -2128,6 +2678,10 @@ class ExecutionAwareMixin:
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         changed = False
         for key, record in list(self._execution_entries.items()):
+            if self._mark_missed_entry_delay_sweep_after_restart(
+                record, now
+            ):
+                changed = True
             if record.get("status") != "pending":
                 continue
             latency_ms = record.get("latency_ms")
@@ -2184,6 +2738,10 @@ class ExecutionAwareMixin:
                     "entry_fee_sol": 0.0,
                     "created_at": now,
                 }
+                self._ensure_entry_delay_sweep(now_entry)
+                self._mark_missed_entry_delay_sweep_after_restart(
+                    now_entry, now
+                )
                 if now >= int(now_entry["target_ts"]):
                     self._mark_execution_entry_unavailable_after_restart(
                         now_entry, now
@@ -2212,18 +2770,21 @@ class ExecutionAwareMixin:
                 self._prepare_execution_entry(position)
                 record = self._execution_entries.get(key)
                 changed = True
-            if record and record.get("status") == "pending":
-                target_ts = int(
-                    record.get("target_ts")
-                    or int(record["entry_ts"])
-                    + int(record.get("latency_ms") or 0)
-                )
-                if now >= target_ts:
-                    self._mark_execution_entry_unavailable_after_restart(
-                        record, now
+            if record:
+                if record.get("status") == "pending":
+                    target_ts = int(
+                        record.get("target_ts")
+                        or int(record["entry_ts"])
+                        + int(record.get("latency_ms") or 0)
                     )
-                    changed = True
-                else:
+                    if now >= target_ts:
+                        self._mark_execution_entry_unavailable_after_restart(
+                            record, now
+                        )
+                        changed = True
+                if record.get("status") == "pending" or (
+                    self._entry_delay_sweep_has_pending(record)
+                ):
                     self._schedule_execution_entry(position)
         if changed:
             self.persist_state()
@@ -2285,6 +2846,69 @@ class ExecutionAwareMixin:
                 if r.get("execution_expected_status") is not None
             }
         )
+        sweep_enabled = bool(
+            getattr(self.config, "execution_entry_delay_sweep", False)
+        )
+        has_sweep_rows = any(
+            isinstance(r.get("entry_delay_sweep"), list) for r in rows
+        )
+        sweep_summary: dict[str, Any] | None = None
+        if sweep_enabled or has_sweep_rows:
+            by_delay: dict[str, Any] = {}
+            for delay_ms in ENTRY_DELAY_SWEEP_MS:
+                items = [
+                    item
+                    for r in rows
+                    if isinstance(r.get("entry_delay_sweep"), list)
+                    for item in r["entry_delay_sweep"]
+                    if isinstance(item, dict)
+                    and int(item.get("delay_ms") or 0) == int(delay_ms)
+                ]
+                statuses: dict[str, int] = {}
+                for item in items:
+                    status = str(item.get("status"))
+                    statuses[status] = statuses.get(status, 0) + 1
+                ratios = [
+                    float(item["entry_quote_output_ratio_vs_primary"])
+                    for item in items
+                    if item.get("entry_quote_output_ratio_vs_primary")
+                    is not None
+                ]
+                estimates = [
+                    float(item["execution_adjusted_pnl_estimate"])
+                    for item in items
+                    if item.get("execution_adjusted_pnl_estimate") is not None
+                ]
+                expected_estimates = [
+                    float(item["execution_expected_pnl_estimate"])
+                    for item in items
+                    if item.get("execution_expected_pnl_estimate") is not None
+                ]
+                by_delay[str(int(delay_ms))] = {
+                    "delay_ms": int(delay_ms),
+                    "observations": len(items),
+                    "statuses": statuses,
+                    "entry_quote_output_ratio_vs_primary_mean": (
+                        sum(ratios) / len(ratios) if ratios else None
+                    ),
+                    "execution_adjusted_estimate_count": len(estimates),
+                    "execution_adjusted_pnl_estimate_sol": (
+                        sum(estimates) if estimates else 0.0
+                    ),
+                    "execution_expected_estimate_count": len(
+                        expected_estimates
+                    ),
+                    "execution_expected_pnl_estimate_sol": (
+                        sum(expected_estimates)
+                        if expected_estimates
+                        else 0.0
+                    ),
+                }
+            sweep_summary = {
+                "enabled": sweep_enabled,
+                "intervals_ms": list(ENTRY_DELAY_SWEEP_MS),
+                "by_delay_ms": by_delay,
+            }
         return {
             "primary_closed": primary_closed,
             # ``closed`` historically named observation rows. Keep it aligned
@@ -2360,4 +2984,9 @@ class ExecutionAwareMixin:
                 )
                 for status in expected_statuses
             },
+            **(
+                {"entry_delay_sweep": sweep_summary}
+                if sweep_summary is not None
+                else {}
+            ),
         }
