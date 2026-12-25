@@ -462,6 +462,7 @@ class ExecutionAwareMixin:
         phase: str,
         *,
         start_deadline_ts: int | None = None,
+        start_earliest_ts: int | None = None,
     ) -> None:
         """Acquire observer concurrency/budget, yielding to primary quotes.
 
@@ -475,18 +476,32 @@ class ExecutionAwareMixin:
         When ``start_deadline_ts`` is supplied (time-aligned sweep intervals),
         waiting past the alignment deadline raises
         :class:`ExecutionQuoteStartLate` without consuming quote budget or
-        starting an HTTP request.
+        starting an HTTP request. When ``start_earliest_ts`` is supplied, the
+        observer waits until that earliest permitted start instead of issuing
+        an early request.
 
         Raises :class:`ExecutionQuoteDeferred` without consuming budget when
         the observer must yield or its request budget is exhausted.
         """
         if not self._execution_quote_budget_available(key):
             raise ExecutionQuoteDeferred(EXECUTION_QUOTE_BUDGET_EXHAUSTED)
+        if (
+            start_deadline_ts is not None
+            and start_earliest_ts is not None
+            and int(start_earliest_ts) > int(start_deadline_ts)
+        ):
+            raise ExecutionQuoteStartLate(int(start_deadline_ts))
 
         def _past_deadline() -> bool:
             return (
                 start_deadline_ts is not None
                 and int(time.time() * 1000) > int(start_deadline_ts)
+            )
+
+        def _before_earliest() -> bool:
+            return (
+                start_earliest_ts is not None
+                and int(time.time() * 1000) < int(start_earliest_ts)
             )
 
         defer_s = max(
@@ -503,6 +518,29 @@ class ExecutionAwareMixin:
         while True:
             if _past_deadline():
                 raise ExecutionQuoteStartLate(int(start_deadline_ts))
+            if _before_earliest():
+                wait_s = max(
+                    0.001,
+                    (
+                        int(start_earliest_ts)
+                        - int(time.time() * 1000)
+                    )
+                    / 1000.0,
+                )
+                if start_deadline_ts is not None:
+                    wait_s = min(
+                        wait_s,
+                        max(
+                            0.0,
+                            (
+                                int(start_deadline_ts)
+                                - int(time.time() * 1000)
+                            )
+                            / 1000.0,
+                        ),
+                    )
+                await asyncio.sleep(wait_s)
+                continue
             while self._execution_primary_quote_busy():
                 if _past_deadline():
                     raise ExecutionQuoteStartLate(int(start_deadline_ts))
@@ -514,6 +552,8 @@ class ExecutionAwareMixin:
             primary_defer_started = None
             if _past_deadline():
                 raise ExecutionQuoteStartLate(int(start_deadline_ts))
+            if _before_earliest():
+                continue
             wait_timeout = queue_timeout_s
             if start_deadline_ts is not None:
                 remaining_s = max(
@@ -539,6 +579,9 @@ class ExecutionAwareMixin:
             if _past_deadline():
                 semaphore.release()
                 raise ExecutionQuoteStartLate(int(start_deadline_ts))
+            if _before_earliest():
+                semaphore.release()
+                continue
             if self._execution_primary_quote_busy():
                 semaphore.release()
                 continue
@@ -589,33 +632,62 @@ class ExecutionAwareMixin:
         factory: Any,
         timeout_s: float,
         start_deadline_ts: int | None = None,
+        start_earliest_ts: int | None = None,
         on_request_start: Any | None = None,
     ) -> tuple[Any, float]:
         """Run one actual observer quote request inside the isolated budget.
 
         Returns ``(result, queue_wait_ms)`` so observer-queue waiting is
         measured separately from the Jupiter request latency. When
-        ``start_deadline_ts`` is given, a request that cannot begin by that
-        time is not issued and raises :class:`ExecutionQuoteStartLate`.
-        ``on_request_start`` receives the epoch-ms wall timestamp immediately
-        before the provider request is invoked.
+        ``start_deadline_ts``/``start_earliest_ts`` are given, the outbound
+        request must begin inside that inclusive alignment window: an early
+        wake waits until the earliest permitted time, while missing the
+        deadline raises :class:`ExecutionQuoteStartLate` without sending the
+        request, refunding its budget unit. ``on_request_start`` receives the
+        epoch-ms wall timestamp immediately before the provider request is
+        invoked.
         """
         started_wait = time.monotonic()
         await self._acquire_execution_quote_slot(
-            key, phase, start_deadline_ts=start_deadline_ts
+            key,
+            phase,
+            start_deadline_ts=start_deadline_ts,
+            start_earliest_ts=start_earliest_ts,
         )
         queue_wait_ms = round((time.monotonic() - started_wait) * 1000, 1)
+        while (
+            start_earliest_ts is not None
+            and int(time.time() * 1000) < int(start_earliest_ts)
+        ):
+            remaining_s = max(
+                0.001,
+                (int(start_earliest_ts) - int(time.time() * 1000))
+                / 1000.0,
+            )
+            if (
+                start_deadline_ts is not None
+                and int(time.time() * 1000) > int(start_deadline_ts)
+            ):
+                break
+            await asyncio.sleep(remaining_s)
         request_started_at_ms = int(time.time() * 1000)
         if (
             start_deadline_ts is not None
             and request_started_at_ms > int(start_deadline_ts)
+        ) or (
+            start_earliest_ts is not None
+            and request_started_at_ms < int(start_earliest_ts)
         ):
             # The slot is held but no HTTP request is issued: refund the
-            # budget unit so a late interval is non-contributing and does not
-            # consume another interval's quote budget.
+            # budget unit so an out-of-window interval is non-contributing
+            # and does not consume another interval's quote budget.
             self._refund_execution_quote_budget(key)
             self._release_execution_quote_slot()
-            raise ExecutionQuoteStartLate(int(start_deadline_ts))
+            raise ExecutionQuoteStartLate(
+                int(start_deadline_ts)
+                if start_deadline_ts is not None
+                else int(start_earliest_ts or 0)
+            )
         if callable(on_request_start):
             on_request_start(request_started_at_ms)
         try:
@@ -697,6 +769,8 @@ class ExecutionAwareMixin:
         return {
             "delay_ms": int(delay_ms),
             "target_ts": target_ts,
+            "request_earliest_ts": target_ts
+            - ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
             "request_deadline_ts": target_ts
             + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
             "status": "pending",
@@ -764,6 +838,11 @@ class ExecutionAwareMixin:
                 item["target_ts"] = entry_ts + int(delay_ms)
                 changed = True
             target_ts = int(item.get("target_ts"))
+            if item.get("request_earliest_ts") is None:
+                item["request_earliest_ts"] = (
+                    target_ts - ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+                )
+                changed = True
             if item.get("request_deadline_ts") is None:
                 item["request_deadline_ts"] = (
                     target_ts + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
@@ -1244,6 +1323,10 @@ class ExecutionAwareMixin:
             entry_ts = int(record.get("entry_ts") or snapshot["entry_ts"])
             delay_ms = int(item.get("delay_ms") or 0)
             target_ts = int(item.get("target_ts") or entry_ts + delay_ms)
+            request_earliest_ts = int(
+                item.get("request_earliest_ts")
+                or target_ts - ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
+            )
             request_deadline_ts = int(
                 item.get("request_deadline_ts")
                 or target_ts + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS
@@ -1289,6 +1372,7 @@ class ExecutionAwareMixin:
                     ),
                     timeout_s=self.config.quote_timeout_s + 2.0,
                     start_deadline_ts=request_deadline_ts,
+                    start_earliest_ts=request_earliest_ts,
                     on_request_start=_on_request_start,
                 )
                 quote_completed_at_ms = int(time.time() * 1000)
@@ -1307,6 +1391,7 @@ class ExecutionAwareMixin:
                         "ms": round((time.monotonic() - started) * 1000, 1),
                         "queue_wait_ms": queue_wait_ms,
                         "request_alignment": request_alignment,
+                        "request_earliest_ts": request_earliest_ts,
                         "request_deadline_ts": request_deadline_ts,
                     }
                 )
@@ -1465,6 +1550,7 @@ class ExecutionAwareMixin:
                     "request_started_at_ms": request_started_at_ms,
                     "request_start_delay_ms": request_start_delay_ms,
                     "request_alignment": request_alignment,
+                    "request_earliest_ts": request_earliest_ts,
                     "request_deadline_ts": request_deadline_ts,
                     "quote_completed_at_ms": quote_completed_at_ms,
                     "quote_provider_latency_ms": (
@@ -2790,6 +2876,9 @@ class ExecutionAwareMixin:
                     sweep_row = {
                         "delay_ms": item.get("delay_ms"),
                         "target_ts": item.get("target_ts"),
+                        "request_earliest_ts": item.get(
+                            "request_earliest_ts"
+                        ),
                         "request_deadline_ts": item.get(
                             "request_deadline_ts"
                         ),

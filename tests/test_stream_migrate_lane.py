@@ -7490,6 +7490,69 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 "execution_aware_without_modeled_onchain_failures",
             )
 
+    def test_time_aligned_quote_request_enforces_earliest_and_latest_window(
+        self,
+    ) -> None:
+        from stream_lane.execution_aware import ExecutionQuoteStartLate
+
+        async def scenario(tmp: str) -> None:
+            lane = StreamMigrateLane(
+                self._config(
+                    tmp,
+                    execution_quote_budget_per_trade=4,
+                ),
+                {},
+            )
+            called: list[int] = []
+            now_ms = int(time.time() * 1000)
+            earliest = now_ms + 80
+            deadline = now_ms + 260
+
+            async def factory() -> str:
+                called.append(int(time.time() * 1000))
+                return "quoted"
+
+            result, queue_wait_ms = await lane._execution_quote_request(
+                key="MINT:1",
+                phase="test",
+                factory=factory,
+                timeout_s=1.0,
+                start_earliest_ts=earliest,
+                start_deadline_ts=deadline,
+            )
+            self.assertEqual(result, "quoted")
+            self.assertEqual(len(called), 1)
+            self.assertGreaterEqual(called[0], earliest)
+            self.assertLessEqual(called[0], deadline)
+            self.assertGreaterEqual(queue_wait_ms, 0.0)
+            self.assertEqual(
+                lane._execution_quote_budget_used("MINT:1"), 1
+            )
+
+            impossible_called: list[bool] = []
+
+            async def impossible_factory() -> str:
+                impossible_called.append(True)
+                return "never"
+
+            bad_now = int(time.time() * 1000)
+            with self.assertRaises(ExecutionQuoteStartLate):
+                await lane._execution_quote_request(
+                    key="MINT:2",
+                    phase="test",
+                    factory=impossible_factory,
+                    timeout_s=1.0,
+                    start_earliest_ts=bad_now + 120,
+                    start_deadline_ts=bad_now + 20,
+                )
+            self.assertEqual(impossible_called, [])
+            self.assertEqual(
+                lane._execution_quote_budget_used("MINT:2"), 0
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(scenario(tmp))
+
     def test_observer_quote_slot_defers_to_primary_and_limits_concurrency(
         self,
     ) -> None:
@@ -8178,6 +8241,16 @@ class ExecutionAwarePaperTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(item["request_started_at_ms"])
                 self.assertIsNotNone(item["quote_completed_at_ms"])
+                self.assertEqual(
+                    item["request_earliest_ts"],
+                    item["target_ts"]
+                    - ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+                )
+                self.assertEqual(
+                    item["request_deadline_ts"],
+                    item["target_ts"]
+                    + ENTRY_DELAY_SWEEP_MAX_START_LATE_MS,
+                )
                 self.assertEqual(item["quote_provider_latency_ms"], 25.0)
                 self.assertEqual(
                     item["request_start_delay_ms"],

@@ -25,6 +25,7 @@ from paper_bot.entry_paths import (
     JUPITER_ORDER_EXECUTE,
     LOCAL_SIGNING_JITO_RPCFAST_BEAM,
     PUMPAPI_LOCAL_TRANSACTION,
+    PUMP_FUN_AMM_PROGRAM_ID,
     STAGE_BROADCAST,
     STAGE_QUOTE,
     STAGE_SIGN,
@@ -57,6 +58,10 @@ def _unsigned_transaction_b64(
     mint: str,
     taker: str,
     pool: str | None = None,
+    *,
+    pool_as_program: bool = False,
+    program_id: str | None = None,
+    instruction_data: bytes = b"buy",
 ) -> str:
     """Build a decodable unsigned Solana transaction for PumpAPI mocks."""
     from solders.hash import Hash
@@ -71,9 +76,15 @@ def _unsigned_transaction_b64(
         AccountMeta(payer, True, True),
         AccountMeta(Pubkey.from_string(mint), False, True),
     ]
-    if pool:
+    if pool and not pool_as_program:
         metas.append(AccountMeta(Pubkey.from_string(pool), False, False))
-    instruction = Instruction(Pubkey.new_unique(), b"buy", metas)
+    if program_id:
+        program = Pubkey.from_string(program_id)
+    elif pool_as_program and pool:
+        program = Pubkey.from_string(pool)
+    else:
+        program = Pubkey.new_unique()
+    instruction = Instruction(program, instruction_data, metas)
     message = Message.new_with_blockhash(
         [instruction], payer, Hash.default()
     )
@@ -81,19 +92,30 @@ def _unsigned_transaction_b64(
     return base64.b64encode(bytes(tx)).decode("ascii")
 
 
-def _fill_meta(mint: str, taker: str, amount: str = "1000000") -> dict:
+def _fill_meta(
+    mint: str,
+    taker: str,
+    amount: str = "1000000",
+    *,
+    block_time: int | None = 1_700_000_000,
+    pre_rows: list | None = None,
+    omit_pre_rows: bool = False,
+) -> dict:
+    meta: dict = {
+        "err": None,
+        "postTokenBalances": [
+            {
+                "mint": mint,
+                "owner": taker,
+                "uiTokenAmount": {"amount": amount},
+            }
+        ],
+    }
+    if not omit_pre_rows:
+        meta["preTokenBalances"] = [] if pre_rows is None else pre_rows
     return {
-        "meta": {
-            "err": None,
-            "preTokenBalances": [],
-            "postTokenBalances": [
-                {
-                    "mint": mint,
-                    "owner": taker,
-                    "uiTokenAmount": {"amount": amount},
-                }
-            ],
-        },
+        "meta": meta,
+        "blockTime": block_time,
         "transaction": {"message": {"accountKeys": []}},
     }
 
@@ -380,13 +402,18 @@ class EntryPathBenchmarkTests(unittest.TestCase):
                 )
                 observations = broadcast_result["observations"]
                 self.assertEqual(
-                    observations["confirmation_observed_ms"],
+                    observations["transaction_confirmed_observed_ms"],
                     bts["transaction_confirmed_ms"],
                 )
                 self.assertIsNotNone(
                     observations["provider_reported_fill_ms"]
                 )
-                self.assertIsNone(observations["onchain_fill_verified_ms"])
+                self.assertIsNone(
+                    observations["fill_verified_observed_ms"]
+                )
+                self.assertIsNone(
+                    observations["actual_fill_block_time_ms"]
+                )
                 self.assertEqual(
                     broadcast_result["fill_verification"]["status"],
                     "unavailable_missing_rpc_url",
@@ -697,20 +724,41 @@ class EntryPathBenchmarkTests(unittest.TestCase):
             self.assertTrue(
                 broadcast_result["fill_verification"]["verified"]
             )
+            self.assertEqual(
+                broadcast_result["fill_verification"]["pre_balance_basis"],
+                "zero_no_matching_row_in_present_list",
+            )
             bts = broadcast_result["timestamps"]
             for field in ENTRY_TIMESTAMP_FIELDS:
                 self.assertIsNotNone(bts[field], field)
             observations = broadcast_result["observations"]
             self.assertEqual(
-                observations["confirmation_observed_ms"],
+                observations["transaction_confirmed_observed_ms"],
+                bts["transaction_confirmed_ms"],
+            )
+            self.assertIsNotNone(
+                observations["fill_verified_observed_ms"]
+            )
+            self.assertGreaterEqual(
+                observations["fill_verified_observed_ms"],
                 bts["transaction_confirmed_ms"],
             )
             self.assertEqual(
-                observations["onchain_fill_verified_ms"],
-                bts["actual_fill_ms"],
+                observations["actual_fill_block_time_ms"],
+                1_700_000_000_000,
             )
-            self.assertGreaterEqual(
-                bts["actual_fill_ms"], bts["transaction_confirmed_ms"]
+            self.assertEqual(
+                bts["actual_fill_ms"], 1_700_000_000_000
+            )
+            self.assertEqual(
+                broadcast_result["fill_verification"][
+                    "actual_fill_block_time_ms"
+                ],
+                1_700_000_000_000,
+            )
+            self.assertEqual(
+                broadcast_result["fill_verification"]["verified_at_ms"],
+                observations["fill_verified_observed_ms"],
             )
             self.assertLessEqual(
                 bts["signal_received_ms"], bts["quote_started_ms"]
@@ -1163,6 +1211,19 @@ class EntryPathBenchmarkTests(unittest.TestCase):
         self.assertEqual(
             wrong_pool["error"], "pumpapi_local_pool_mismatch"
         )
+        pool_only_in_keys_b64 = _unsigned_transaction_b64(
+            mint_key,
+            taker_key,
+            pool_key,
+            pool_as_program=True,
+        )
+        pool_not_in_instruction = asyncio.run(
+            run_quote(pool_only_in_keys_b64, expected_pool=pool_key)
+        )
+        self.assertEqual(
+            pool_not_in_instruction["error"],
+            "pumpapi_local_pool_not_in_instruction_accounts",
+        )
         wrong_input = asyncio.run(
             run_quote(
                 valid_b64,
@@ -1200,9 +1261,61 @@ class EntryPathBenchmarkTests(unittest.TestCase):
         self.assertTrue(inspection["transaction_inspected"])
         self.assertEqual(inspection["requested_in_amount"], 40_000_000)
         self.assertTrue(inspection["input_amount_verified"])
+        self.assertEqual(
+            inspection["input_amount_verification_status"],
+            "provider_metadata_verified",
+        )
+        self.assertEqual(inspection["provider_metadata_status"], "verified")
+        self.assertTrue(inspection["expected_pool_in_instruction_accounts"])
+        self.assertTrue(inspection["expected_pool_co_occurs_with_mint"])
         self.assertEqual(inspection["reported_out_amount"], 120_000_000)
         self.assertEqual(valid["quote"]["request_pool"], pool_key)
         self.assertEqual(valid["quote"]["request_id"], "REQ-1")
+
+        metadata_missing = asyncio.run(
+            run_quote(valid_b64, expected_pool=pool_key)
+        )
+        self.assertEqual(metadata_missing["status"], "ok")
+        missing_inspection = metadata_missing["quote"]["inspection"]
+        self.assertEqual(
+            missing_inspection["provider_metadata_status"], "missing"
+        )
+        self.assertFalse(missing_inspection["input_amount_verified"])
+        self.assertEqual(
+            missing_inspection["input_amount_verification_status"],
+            "unverified_metadata_and_instruction_data_unavailable",
+        )
+        instruction_data = (
+            bytes(range(8))
+            + (40_000_000).to_bytes(8, "little")
+            + (123).to_bytes(8, "little")
+        )
+        instruction_verified_b64 = _unsigned_transaction_b64(
+            mint_key,
+            taker_key,
+            pool_key,
+            program_id=PUMP_FUN_AMM_PROGRAM_ID,
+            instruction_data=instruction_data,
+        )
+        instruction_verified = asyncio.run(
+            run_quote(
+                instruction_verified_b64,
+                expected_pool=pool_key,
+            )
+        )
+        self.assertEqual(instruction_verified["status"], "ok")
+        instr_inspection = instruction_verified["quote"]["inspection"]
+        self.assertEqual(
+            instr_inspection["provider_metadata_status"], "missing"
+        )
+        self.assertTrue(instr_inspection["input_amount_verified"])
+        self.assertEqual(
+            instr_inspection["input_amount_verification_status"],
+            "instruction_data_verified",
+        )
+        self.assertTrue(
+            instr_inspection["instruction_data_matches_requested"]
+        )
 
     def test_missing_onchain_token_delta_does_not_set_actual_fill(
         self,
@@ -1285,8 +1398,135 @@ class EntryPathBenchmarkTests(unittest.TestCase):
             result["fill_verification"]["status"], "not_verified"
         )
         self.assertFalse(result["fill_verification"]["verified"])
-        self.assertIsNone(result["observations"]["onchain_fill_verified_ms"])
+        self.assertIsNone(result["observations"]["fill_verified_observed_ms"])
+        self.assertIsNone(
+            result["observations"]["actual_fill_block_time_ms"]
+        )
         self.assertIsNone(result["latencies_ms"]["total_ms"])
+
+    def test_fill_block_time_and_token_balance_edge_cases(self) -> None:
+        from solders.keypair import Keypair
+
+        mint_key = str(Keypair().pubkey())
+        taker_key = str(Keypair().pubkey())
+        unsigned_b64 = _unsigned_transaction_b64(mint_key, taker_key)
+
+        async def run_with_fill(
+            fill: dict,
+        ) -> dict:
+            async def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.host == "pump.example":
+                    return httpx.Response(
+                        200, json={"transaction": unsigned_b64}
+                    )
+                payload = _request_json(request)
+                if payload["method"] == "sendTransaction":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": "RPC_SIG",
+                        },
+                    )
+                if payload["method"] == "getSignatureStatuses":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "value": [
+                                    {"confirmationStatus": "confirmed"}
+                                ]
+                            },
+                        },
+                    )
+                if payload["method"] == "getTransaction":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": fill,
+                        },
+                    )
+                raise AssertionError(
+                    f"unexpected method {payload['method']}"
+                )
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ) as client:
+                return await run_entry_path_benchmark(
+                    _base_config(
+                        mint=mint_key,
+                        taker_pubkey=taker_key,
+                        path=PUMPAPI_LOCAL_TRANSACTION,
+                        pumpapi_url="https://pump.example/api",
+                        rpc_url="https://rpc.example",
+                        poll_interval_s=0.0,
+                        live_trading_enabled=True,
+                    ),
+                    stage=STAGE_BROADCAST,
+                    approve_broadcast=True,
+                    signer=lambda value: "SIGNED_TX",
+                    client=client,
+                )
+
+        without_block_time = asyncio.run(
+            run_with_fill(
+                _fill_meta(
+                    mint_key,
+                    taker_key,
+                    block_time=None,
+                )
+            )
+        )
+        self.assertEqual(without_block_time["status"], "ok")
+        self.assertEqual(
+            without_block_time["fill_verification"]["status"],
+            "verified_without_block_time",
+        )
+        self.assertTrue(
+            without_block_time["fill_verification"]["verified"]
+        )
+        self.assertIsNone(
+            without_block_time["timestamps"]["actual_fill_ms"]
+        )
+        self.assertIsNone(
+            without_block_time["observations"][
+                "actual_fill_block_time_ms"
+            ]
+        )
+        self.assertIsNotNone(
+            without_block_time["observations"][
+                "fill_verified_observed_ms"
+            ]
+        )
+
+        missing_pre_rows = asyncio.run(
+            run_with_fill(
+                _fill_meta(
+                    mint_key,
+                    taker_key,
+                    omit_pre_rows=True,
+                )
+            )
+        )
+        self.assertEqual(missing_pre_rows["status"], "ok")
+        self.assertFalse(missing_pre_rows["fill_verification"]["verified"])
+        self.assertEqual(
+            missing_pre_rows["fill_verification"]["status"],
+            "ambiguous_token_balances",
+        )
+        self.assertEqual(
+            missing_pre_rows["fill_verification"]["pre_balance_basis"],
+            "missing_rows",
+        )
+        self.assertIsNone(
+            missing_pre_rows["timestamps"]["actual_fill_ms"]
+        )
 
     def test_compare_results_and_config_repr_redaction(self) -> None:
         secret_config = _base_config(

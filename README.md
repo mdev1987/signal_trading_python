@@ -348,13 +348,16 @@ reused between intervals. Intervals run as independent tasks so a higher
 `LANE_EXECUTION_MAX_CONCURRENT_QUOTES` can capture overlapping intervals.
 
 An interval is a valid observation only when its outbound HTTP request starts
-within `±50 ms` of `target_ts`. If primary-quote priority or the observer
-queue prevents that (including when an early interval target is blocked by a
-slow primary quote), the interval is **not sent** and is recorded with
-`status = entry_delay_unavailable_start_late` and
+inside the inclusive `±50 ms` window around `target_ts`
+(`request_earliest_ts = target_ts - 50 ms`, `request_deadline_ts = target_ts +
+50 ms`). If a task wakes before the earliest boundary it waits until the
+earliest permitted start rather than sending early. If primary-quote priority
+or the observer queue prevents meeting the window (including when an early
+interval target is blocked by a slow primary quote), the interval is **not
+sent** and is recorded with `status = entry_delay_unavailable_start_late` and
 `request_alignment = late` (`not_started` for deferred/queue-timeout paths,
-`missed_after_restart` for downtime misses). Late/misaligned intervals carry
-no quote output, ratio or PnL estimate and do not consume quote budget. Late
+`missed_after_restart` for downtime misses). Out-of-window intervals carry no
+quote output, ratio or PnL estimate and do not consume quote budget. Late
 quotes never appear as `status = ok`. A target whose time passed during a
 restart is marked `entry_delay_unavailable_after_restart` with no substitute
 quote; only future intervals resume.
@@ -409,33 +412,52 @@ Every result records the ten requested timestamps
 `transaction_built_ms`, `sign_completed_ms`, `broadcast_started_ms`,
 `rpc_accepted_ms`, `transaction_processed_ms`, `transaction_confirmed_ms`,
 `actual_fill_ms`) and derived latencies, plus supplemental `observations`
-(`confirmation_observed_ms`, `provider_reported_fill_ms`,
-`onchain_fill_verified_ms`) and a `fill_verification` block. Co-observed
-stages are noted in `stage_notes`.
+(`transaction_confirmed_observed_ms`, `provider_reported_fill_ms`,
+`fill_verified_observed_ms`, `actual_fill_block_time_ms`) and a
+`fill_verification` block. Co-observed stages are noted in `stage_notes`.
 
 - `signal_received_ms` is the original upstream signal event time when passed
   via `--signal-received-ms` / the `signal_received_ms=` function argument;
   otherwise the benchmark call time is stamped and explicitly labeled in
   `signal_received_source` and `stage_notes`.
 - Confirmation observation is separate from actual fill. Confirmation-polled
-  paths stamp `transaction_confirmed_ms` and `confirmation_observed_ms` when
-  `confirmed`/`finalized` is observed. Jupiter `/execute` returns a
-  provider-reported swap result, whose response time is recorded as
-  `provider_reported_fill_ms`, never as on-chain fill.
-- `actual_fill_ms` is stamped only after a separate Solana RPC
-  `getTransaction` check shows the requested mint's post-minus-pre token
-  balance delta for the taker is positive; `observations.onchain_fill_verified_ms`
-  and `fill_verification` record that evidence. If `getTransaction` is
-  unavailable, times out, or shows no requested-mint delta, `actual_fill_ms`
-  stays null (never a confirmation-status timestamp) and `fill_verification`
-  reports the reason.
+  paths stamp `transaction_confirmed_ms` and
+  `transaction_confirmed_observed_ms` when `confirmed`/`finalized` is
+  observed. Jupiter `/execute` returns a provider-reported swap result, whose
+  response time is recorded as `provider_reported_fill_ms`, never as on-chain
+  fill.
+- `actual_fill_ms` uses the transaction's on-chain `blockTime` converted from
+  Unix seconds to epoch milliseconds (`observations.actual_fill_block_time_ms`),
+  and is stamped only after a separate Solana RPC `getTransaction` check
+  proves the requested mint's post-minus-pre token balance delta for the
+  taker is positive. The RPC verification time is retained separately as
+  `observations.fill_verified_observed_ms`; it is not `actual_fill_ms`.
+  `actual_fill_ms` is labeled with its one-second block-time resolution. If
+  `blockTime` is missing, `actual_fill_ms` stays null while
+  `fill_verification.status = verified_without_block_time` and
+  `fill_verified_observed_ms` is still recorded. If `getTransaction` is
+  unavailable, times out, has ambiguous token-balance rows, or shows no
+  requested-mint delta, `actual_fill_ms` stays null with an explicit
+  `fill_verification` reason.
+- Token-balance parsing distinguishes an explicit zero from missing/ambiguous
+  data: a present balance list with no matching taker/mint row is treated as
+  zero (normal for a newly created token account's pre-balance), while absent
+  or malformed balance rows are reported as `ambiguous_token_balances` or
+  `meta_unavailable` rather than silently zero.
 - PumpAPI unsigned transactions are decoded and inspected before path
-  comparison: the requested mint and taker fee payer must be present, an
-  optional `--expected-pool` account must be present, and provider-returned
-  mint/pool/input/output metadata must match the request. Mismatches fail the
-  row with a sanitized `pumpapi_local_*_mismatch` error. Jupiter requests use
-  the production exclusions (`excludeRouters=dflow,okx,jupiterz`,
-  `excludeDexes=Pump.fun`).
+  comparison. The requested mint and taker fee payer must be present, and the
+  decoded instruction account-index mapping must reference the requested
+  mint and (when `--expected-pool` is configured) the expected pool inside an
+  instruction that also references that mint. Account-key presence alone is
+  not accepted for pool verification. Provider-returned mint/pool/input/output
+  metadata must match the request. Input amount verification is explicitly
+  classified as `provider_metadata_verified`,
+  `provider_metadata_and_instruction_data_verified`,
+  `instruction_data_verified`, `unverified_missing_provider_metadata`, or
+  `unverified_metadata_and_instruction_data_unavailable`; missing metadata is
+  never reported as verified. Mismatches fail the row with a sanitized
+  `pumpapi_local_*` error. Jupiter requests use the production exclusions
+  (`excludeRouters=dflow,okx,jupiterz`, `excludeDexes=Pump.fun`).
 - Default `--stage quote` never signs or broadcasts; `--stage sign` signs
   locally only; `--stage broadcast` requires `--approve-live-broadcast` and
   `LIVE_TRADING_ENABLED=1` **inside `run_entry_path_benchmark()`** (not only

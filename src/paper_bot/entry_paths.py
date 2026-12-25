@@ -37,6 +37,13 @@ import httpx
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
+PUMP_FUN_BONDING_CURVE_PROGRAM_ID = (
+    "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+)
+PUMP_FUN_AMM_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+PUMP_FUN_SWAP_PROGRAM_IDS = frozenset(
+    {PUMP_FUN_BONDING_CURVE_PROGRAM_ID, PUMP_FUN_AMM_PROGRAM_ID}
+)
 DEFAULT_JITO_URL = (
     "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles"
 )
@@ -60,9 +67,10 @@ ENTRY_TIMESTAMP_FIELDS: tuple[str, ...] = (
 # entry-stage fields so confirmation observation is never conflated with a
 # verified on-chain fill.
 OBSERVATION_TIMESTAMP_FIELDS: tuple[str, ...] = (
-    "confirmation_observed_ms",
+    "transaction_confirmed_observed_ms",
     "provider_reported_fill_ms",
-    "onchain_fill_verified_ms",
+    "fill_verified_observed_ms",
+    "actual_fill_block_time_ms",
 )
 
 JUPITER_ORDER_EXECUTE = "jupiter_order_execute"
@@ -144,9 +152,10 @@ class EntryExecutionTiming:
     transaction_processed_ms: int | None = None
     transaction_confirmed_ms: int | None = None
     actual_fill_ms: int | None = None
-    confirmation_observed_ms: int | None = None
+    transaction_confirmed_observed_ms: int | None = None
     provider_reported_fill_ms: int | None = None
-    onchain_fill_verified_ms: int | None = None
+    fill_verified_observed_ms: int | None = None
+    actual_fill_block_time_ms: int | None = None
     stage_notes: list[str] = field(default_factory=list)
 
     def mark(self, name: str, value: int | None = None) -> int:
@@ -363,10 +372,12 @@ def _inspect_pumpapi_transaction(
 
     A PumpAPI local transaction must pay from the requested taker wallet and
     reference the requested mint. When ``expected_pool`` is configured the
-    pool account must also be present, and any input/output amounts returned
-    by the provider must match the requested notional. This prevents
-    comparing a transaction built for a different mint, wallet, amount or
-    pool.
+    pool account must appear in the decoded account-index mapping of an
+    actual instruction that also references the requested mint, not merely
+    somewhere in the global account-key list. Input/output metadata is
+    classified explicitly (provider metadata verified, missing, or
+    independently corroborated by recognized Pump.fun instruction data)
+    rather than treating missing metadata as verified.
     """
     try:
         from solders.transaction import VersionedTransaction
@@ -385,12 +396,79 @@ def _inspect_pumpapi_transaction(
     if not account_keys or account_keys[0] != config.taker_pubkey:
         raise EntryBenchmarkError("pumpapi_local_taker_not_fee_payer")
 
+    decoded_instructions: list[dict[str, Any]] = []
+    program_ids: list[str] = []
+    try:
+        for position, instruction in enumerate(tx.message.instructions):
+            program_index = int(instruction.program_id_index)
+            program_id = (
+                account_keys[program_index]
+                if 0 <= program_index < len(account_keys)
+                else None
+            )
+            if program_id and program_id not in program_ids:
+                program_ids.append(program_id)
+            accounts: list[str] = []
+            for raw_index in instruction.accounts:
+                index = int(raw_index)
+                if 0 <= index < len(account_keys):
+                    accounts.append(account_keys[index])
+            data = bytes(instruction.data)
+            decoded_instructions.append(
+                {
+                    "index": position,
+                    "program_id": program_id,
+                    "accounts": accounts,
+                    "data": data,
+                }
+            )
+    except Exception as exc:  # noqa: BLE001 - decode failure is a mismatch
+        raise EntryBenchmarkError(
+            f"pumpapi_local_instruction_decode_failed:{type(exc).__name__}"
+        ) from exc
+    lookup_tables = getattr(tx.message, "address_table_lookups", None) or []
+    uses_lookup_tables = bool(lookup_tables)
+    requested_mint_in_instruction_accounts = any(
+        config.mint in instruction["accounts"]
+        for instruction in decoded_instructions
+    )
+    taker_in_instruction_accounts = any(
+        config.taker_pubkey in instruction["accounts"]
+        for instruction in decoded_instructions
+    )
+
     expected_pool = str(config.expected_pool or "").strip()
     pool_present: bool | None = None
+    pool_in_instruction_accounts: bool | None = None
+    pool_instruction_indexes: list[int] = []
+    pool_co_occurs_with_mint: bool | None = None
     if expected_pool:
         if expected_pool not in account_keys:
+            if uses_lookup_tables:
+                raise EntryBenchmarkError(
+                    "pumpapi_local_pool_unverifiable_lookup_tables"
+                )
             raise EntryBenchmarkError("pumpapi_local_pool_mismatch")
         pool_present = True
+        pool_instruction_indexes = [
+            int(instruction["index"])
+            for instruction in decoded_instructions
+            if expected_pool in instruction["accounts"]
+        ]
+        pool_in_instruction_accounts = bool(pool_instruction_indexes)
+        if not pool_in_instruction_accounts:
+            raise EntryBenchmarkError(
+                "pumpapi_local_pool_not_in_instruction_accounts"
+            )
+        pool_co_occurs_with_mint = any(
+            expected_pool in instruction["accounts"]
+            and config.mint in instruction["accounts"]
+            for instruction in decoded_instructions
+        )
+        if not pool_co_occurs_with_mint:
+            raise EntryBenchmarkError(
+                "pumpapi_local_pool_mint_mismatch"
+            )
 
     requested_in_amount = max(
         1, round(float(config.notional_sol) * LAMPORTS_PER_SOL)
@@ -401,6 +479,11 @@ def _inspect_pumpapi_transaction(
         if candidate is not None:
             reported_in_amount = candidate
             break
+    provider_metadata_status = (
+        "verified"
+        if reported_in_amount == requested_in_amount
+        else "missing"
+    )
     if (
         reported_in_amount is not None
         and reported_in_amount != requested_in_amount
@@ -425,31 +508,93 @@ def _inspect_pumpapi_transaction(
         or metadata.get("pool_id")
         or ""
     ).strip()
-    # Best-effort program id inspection for comparison audit context.
-    program_ids: list[str] = []
-    try:
-        for instruction in tx.message.instructions:
-            index = int(instruction.program_id_index)
-            if 0 <= index < len(account_keys):
-                program_id = account_keys[index]
-                if program_id not in program_ids:
-                    program_ids.append(program_id)
-    except Exception:  # noqa: BLE001 - metadata is optional audit detail
-        program_ids = []
+
+    instruction_amount_candidates: list[dict[str, Any]] = []
+    instruction_data_matches_requested = False
+    for instruction in decoded_instructions:
+        if instruction["program_id"] not in PUMP_FUN_SWAP_PROGRAM_IDS:
+            continue
+        data = instruction["data"]
+        if len(data) < 16:
+            continue
+        values: list[int] = []
+        # Anchor instruction arguments follow the 8-byte discriminator.
+        for offset in range(8, len(data) - 7, 8):
+            values.append(
+                int.from_bytes(data[offset : offset + 8], "little")
+            )
+        if not values:
+            continue
+        if requested_in_amount in values:
+            instruction_data_matches_requested = True
+        instruction_amount_candidates.append(
+            {
+                "instruction_index": instruction["index"],
+                "program_id": instruction["program_id"],
+                "discriminator_hex": data[:8].hex(),
+                "u64_args": values,
+                "contains_requested_in_amount": (
+                    requested_in_amount in values
+                ),
+            }
+        )
+    if (
+        provider_metadata_status == "verified"
+        and instruction_data_matches_requested
+    ):
+        input_amount_verification_status = (
+            "provider_metadata_and_instruction_data_verified"
+        )
+        input_amount_verified = True
+    elif provider_metadata_status == "verified":
+        input_amount_verification_status = (
+            "provider_metadata_verified"
+        )
+        input_amount_verified = True
+    elif instruction_data_matches_requested:
+        input_amount_verification_status = "instruction_data_verified"
+        input_amount_verified = True
+    elif instruction_amount_candidates:
+        input_amount_verification_status = (
+            "unverified_missing_provider_metadata"
+        )
+        input_amount_verified = False
+    else:
+        input_amount_verification_status = (
+            "unverified_metadata_and_instruction_data_unavailable"
+        )
+        input_amount_verified = False
     return {
         "transaction_inspected": True,
+        "instructions_inspected": len(decoded_instructions),
+        "uses_address_lookup_tables": uses_lookup_tables,
         "requested_mint_present": True,
+        "requested_mint_in_instruction_accounts": (
+            requested_mint_in_instruction_accounts
+        ),
         "requested_taker_present": True,
+        "taker_in_instruction_accounts": taker_in_instruction_accounts,
         "taker_is_fee_payer": True,
         "expected_pool": expected_pool or None,
         "expected_pool_present": pool_present,
+        "expected_pool_in_instruction_accounts": (
+            pool_in_instruction_accounts
+        ),
+        "expected_pool_instruction_indexes": pool_instruction_indexes,
+        "expected_pool_co_occurs_with_mint": pool_co_occurs_with_mint,
         "response_pool": response_pool or None,
         "reported_in_amount": reported_in_amount,
         "requested_in_amount": requested_in_amount,
-        "input_amount_verified": (
-            reported_in_amount == requested_in_amount
-            if reported_in_amount is not None
-            else None
+        "provider_metadata_status": provider_metadata_status,
+        "input_amount_verified": input_amount_verified,
+        "input_amount_verification_status": (
+            input_amount_verification_status
+        ),
+        "instruction_input_amount_candidates": (
+            instruction_amount_candidates
+        ),
+        "instruction_data_matches_requested": (
+            instruction_data_matches_requested
         ),
         "reported_out_amount": reported_out_amount,
         "program_ids": program_ids,
@@ -742,7 +887,7 @@ async def _poll_confirmation(
             if confirmation in {"confirmed", "finalized"}:
                 if timing.transaction_confirmed_ms is None:
                     timing.mark("transaction_confirmed_ms", now)
-                    timing.observe("confirmation_observed_ms", now)
+                    timing.observe("transaction_confirmed_observed_ms", now)
                 # Confirmation is only the receipt status. It is not an
                 # actual fill; run_entry_path_benchmark verifies the on-chain
                 # token balance delta separately before stamping
@@ -759,26 +904,75 @@ async def _poll_confirmation(
         await asyncio.sleep(config.poll_interval_s)
 
 
-def _token_balance_total(
+def _token_balance_breakdown(
     rows: object,
     *,
     mint: str,
     owner: str,
-) -> int | None:
-    """Sum parsed token balances for one owner/mint pair."""
+) -> dict[str, Any]:
+    """Describe parsed token balances for one owner/mint pair.
+
+    A present list with no matching row is an explicit zero (normal for a
+    newly created token account whose pre-transaction balance is absent from
+    the row set). A missing/non-list field or malformed matching row is
+    ambiguous/unavailable, never silently treated as zero.
+    """
     if not isinstance(rows, list):
-        return None
+        return {
+            "available": False,
+            "total": None,
+            "matched_rows": 0,
+            "basis": "missing_rows",
+            "error": "missing_token_balance_list",
+        }
     total = 0
+    matched = 0
     for row in rows:
         if not isinstance(row, dict):
-            continue
+            return {
+                "available": False,
+                "total": None,
+                "matched_rows": matched,
+                "basis": "malformed_rows",
+                "error": "malformed_token_balance_row",
+            }
         if row.get("mint") != mint or row.get("owner") != owner:
             continue
+        matched += 1
         try:
             total += int(row["uiTokenAmount"]["amount"])  # type: ignore[index]
         except (KeyError, TypeError, ValueError):
-            return None
-    return total
+            return {
+                "available": False,
+                "total": None,
+                "matched_rows": matched,
+                "basis": "malformed_matching_row",
+                "error": "malformed_token_balance_amount",
+            }
+    return {
+        "available": True,
+        "total": total,
+        "matched_rows": matched,
+        "basis": (
+            "present"
+            if matched
+            else "zero_no_matching_row_in_present_list"
+        ),
+        "error": None,
+    }
+
+
+def _block_time_ms(result: dict[str, Any]) -> int | None:
+    """Convert an RPC ``blockTime`` (Unix seconds) to epoch milliseconds."""
+    block_time = result.get("blockTime")
+    if isinstance(block_time, bool) or not isinstance(
+        block_time, (int, float)
+    ):
+        return None
+    if not math.isfinite(float(block_time)) or float(block_time) <= 0:
+        return None
+    value = round(float(block_time) * 1000)
+    return int(value) if value > 0 else None
 
 
 async def _verify_onchain_fill(
@@ -790,17 +984,27 @@ async def _verify_onchain_fill(
     """Verify the confirmed transaction moved the requested mint to the taker.
 
     This is intentionally separate from confirmation-status observation.
-    ``actual_fill_ms`` is stamped only after ``getTransaction`` shows a
-    positive post-minus-pre token balance delta for ``config.mint`` owned by
-    ``config.taker_pubkey``. It records the observation time of that verified
-    on-chain evidence, never the earlier confirmation-status timestamp.
+    Verification requires a positive post-minus-pre token balance delta for
+    ``config.mint`` owned by ``config.taker_pubkey``. The verification
+    observation time is stamped as ``fill_verified_observed_ms``.
+    ``actual_fill_ms`` is stamped only from the transaction's on-chain
+    ``blockTime`` (converted to epoch milliseconds, labeled with its
+    one-second resolution) and stays null if ``blockTime`` is unavailable.
+    It is never the RPC verification timestamp and never the earlier
+    confirmation-status timestamp.
     """
     info: dict[str, Any] = {
         "status": "unavailable",
         "verified": False,
         "signature_present": bool(signature),
         "token_balance_delta_raw": None,
+        "pre_token_balance": None,
+        "post_token_balance": None,
+        "pre_balance_basis": None,
+        "post_balance_basis": None,
         "verified_at_ms": None,
+        "actual_fill_block_time_ms": None,
+        "block_time_resolution": "seconds_to_ms",
         "error": None,
     }
     if not signature:
@@ -847,42 +1051,65 @@ async def _verify_onchain_fill(
                 return info
             if meta.get("err"):
                 raise EntryBenchmarkError("transaction_failed_onchain")
-            pre = _token_balance_total(
+            block_time_ms = _block_time_ms(result)
+            info["actual_fill_block_time_ms"] = block_time_ms
+            pre = _token_balance_breakdown(
                 meta.get("preTokenBalances"),
                 mint=config.mint,
                 owner=config.taker_pubkey,
             )
-            post = _token_balance_total(
+            post = _token_balance_breakdown(
                 meta.get("postTokenBalances"),
                 mint=config.mint,
                 owner=config.taker_pubkey,
             )
-            if pre is not None and post is not None:
-                delta = post - pre
-                info["token_balance_delta_raw"] = delta
-                if delta > 0:
-                    verified_ms = _now_ms()
-                    timing.observe("onchain_fill_verified_ms", verified_ms)
+            info["pre_balance_basis"] = pre["basis"]
+            info["post_balance_basis"] = post["basis"]
+            info["pre_token_balance"] = pre["total"]
+            info["post_token_balance"] = post["total"]
+            if not post["available"]:
+                info["status"] = "meta_unavailable"
+                info["error"] = (
+                    f"post_token_balances:{post['error']}"
+                )
+                timing.note("actual_fill_ms_unavailable_post_token_balances")
+                return info
+            if not pre["available"]:
+                info["status"] = "ambiguous_token_balances"
+                info["error"] = f"pre_token_balances:{pre['error']}"
+                timing.note("actual_fill_ms_unavailable_pre_token_balances")
+                return info
+            delta = int(post["total"]) - int(pre["total"])
+            info["token_balance_delta_raw"] = delta
+            if delta > 0:
+                verified_ms = _now_ms()
+                timing.observe("fill_verified_observed_ms", verified_ms)
+                info["verified"] = True
+                info["verified_at_ms"] = verified_ms
+                if block_time_ms is not None:
+                    timing.observe(
+                        "actual_fill_block_time_ms", block_time_ms
+                    )
                     try:
-                        timing.mark("actual_fill_ms", verified_ms)
+                        timing.mark("actual_fill_ms", block_time_ms)
                     except ValueError:
                         pass
                     timing.note(
-                        "actual_fill_ms_is_onchain_balance_verified_observation"
+                        "actual_fill_ms_is_onchain_block_time_seconds_resolution"
                     )
                     info["status"] = "verified"
-                    info["verified"] = True
-                    info["verified_at_ms"] = verified_ms
-                    return info
-                info["status"] = "not_verified"
-                info["error"] = "no_requested_mint_token_delta"
-                timing.note(
-                    "actual_fill_ms_unavailable_no_requested_mint_delta"
-                )
+                else:
+                    timing.note(
+                        "actual_fill_ms_unavailable_missing_onchain_block_time"
+                    )
+                    info["status"] = "verified_without_block_time"
+                    info["error"] = "block_time_unavailable"
                 return info
-            info["status"] = "meta_unavailable"
-            info["error"] = "missing_token_balances"
-            timing.note("actual_fill_ms_unavailable_missing_token_balances")
+            info["status"] = "not_verified"
+            info["error"] = "no_requested_mint_token_delta"
+            timing.note(
+                "actual_fill_ms_unavailable_no_requested_mint_delta"
+            )
             return info
         if time.monotonic() >= deadline:
             info["status"] = "unavailable_timeout"
@@ -948,7 +1175,7 @@ async def _broadcast_jupiter_execute(
     now = _now_ms()
     timing.mark("transaction_processed_ms", now)
     timing.mark("transaction_confirmed_ms", now)
-    timing.observe("confirmation_observed_ms", now)
+    timing.observe("transaction_confirmed_observed_ms", now)
     timing.note(
         "jupiter_execute_reports_accepted_and_confirmed_in_one_response"
     )
